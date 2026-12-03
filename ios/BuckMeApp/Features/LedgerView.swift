@@ -231,6 +231,17 @@ private struct LedgerChart: View {
         let cents: Int64
     }
 
+    private func makeSlices(_ expenses: [BuckMeTransaction]) -> [Slice] {
+        let grouped: [String: [BuckMeTransaction]] = Dictionary(grouping: expenses, by: \.categoryId)
+        var result: [Slice] = []
+        result.reserveCapacity(grouped.count)
+        for (key, items) in grouped {
+            let total: Int64 = items.reduce(Int64(0)) { $0 + $1.amountCents }
+            result.append(Slice(id: key, cents: total))
+        }
+        return result.sorted { $0.cents == $1.cents ? $0.id < $1.id : $0.cents > $1.cents }
+    }
+
     var body: some View {
         let expenses = rows.filter { $0.typeRaw == BuckMeTxType.expense.rawValue }
         VStack(alignment: .leading, spacing: 10) {
@@ -262,9 +273,7 @@ private struct LedgerChart: View {
                 .frame(height: 110)
                 .accessibilityLabel("每日支出趋势")
             } else {
-                let slices = Dictionary(grouping: expenses, by: \.categoryId)
-                    .map { Slice(id: $0.key, cents: $0.value.reduce(0) { $0 + $1.amountCents }) }
-                    .sorted { $0.cents == $1.cents ? $0.id < $1.id : $0.cents > $1.cents }
+                let slices = makeSlices(expenses)
                 Chart(slices) { slice in
                     SectorMark(angle: .value("支出", Double(slice.cents)), innerRadius: .ratio(0.64), angularInset: 1)
                         .foregroundStyle(by: .value("分类", names[slice.id] ?? "未分类"))
@@ -289,7 +298,7 @@ private struct LedgerEditView: View {
     @State private var amount: String
     @State private var categoryID: String
     @State private var note: String
-    @State private var error: String?
+    @State private var errorMessage: String?
 
     init(row: BuckMeTransaction, categories: [BuckMeCategory]) {
         self.row = row
@@ -312,7 +321,7 @@ private struct LedgerEditView: View {
                     ForEach(choices, id: \.id) { Text($0.name).tag($0.id) }
                 }
                 TextField("备注（选填）", text: $note, axis: .vertical)
-                if let error { Text(error).foregroundStyle(BuckMeTheme.danger) }
+                if let errorMessage { Text(errorMessage).foregroundStyle(BuckMeTheme.danger) }
             }
             .navigationTitle("编辑账单").navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -327,13 +336,13 @@ private struct LedgerEditView: View {
 
     private func save() {
         guard let cents = LedgerAmount.cents(amount) else { return }
-        guard row.deletedAt == nil else { error = "这笔账已经删除"; return }
+        guard row.deletedAt == nil else { errorMessage = "这笔账已经删除"; return }
         row.amountCents = cents
         row.categoryId = categoryID
         row.note = note.trimmingCharacters(in: .whitespacesAndNewlines)
         row.updatedAt = .now
         row.needsSync = true
         do { try LedgerBook.save(context); dismiss() }
-        catch { error = "改动没存上，再试一次" }
+        catch { errorMessage = "改动没存上，再试一次" }
     }
 }
