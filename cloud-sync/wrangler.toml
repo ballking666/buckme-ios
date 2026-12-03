@@ -1,0 +1,10 @@
+name = "buckme-cloud-sync"
+main = "src/index.ts"
+compatibility_date = "2026-06-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "buckme-db"
+# 首次部署时换成 wrangler d1 create 返回的 database_id。
+database_id = "00000000-0000-0000-0000-000000000000"

@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.wrangler/
+ios/*.xcodeproj/
+ios/build/
+*.ipa
+.DS_Store
+.env*
+.dev.vars*
+*.mobiledevicepairing

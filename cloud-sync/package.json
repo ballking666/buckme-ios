@@ -1,0 +1,23 @@
+{
+  "name": "buckme-cloud-sync",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "^24.0.0 || >=26.0.0" },
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261201.1",
+    "@types/node": "24.19.4",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2",
+    "wrangler": "4.170.0"
+  },
+  "overrides": {
+    "miniflare": { "ws": "8.23.1" }
+  }
+}

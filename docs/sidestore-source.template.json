@@ -1,0 +1,31 @@
+{
+  "name": "buckme 更新源",
+  "identifier": "com.ballking666.buckme.source",
+  "sourceURL": "https://example.org/sidestore-source.json",
+  "apps": [
+    {
+      "name": "buckme",
+      "bundleIdentifier": "com.ballking666.buckme",
+      "developerName": "buckme",
+      "localizedDescription": "一本随身小账。奶茶、通勤、家教收入，连同攒给 Mac 的那笔钱，都有自己的位置。",
+      "iconURL": "https://example.org/AppIcon.png",
+      "tintColor": "6228BA",
+      "appPermissions": {
+        "entitlements": ["com.apple.security.application-groups"],
+        "privacy": {}
+      },
+      "versions": [
+        {
+          "version": "1.0.0",
+          "buildVersion": "1",
+          "date": "2026-01-01T00:00:00Z",
+          "downloadURL": "https://example.org/BuckMe.ipa",
+          "size": 0,
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "minOSVersion": "17.0"
+        }
+      ]
+    }
+  ],
+  "news": []
+}

@@ -1,0 +1,75 @@
+name: BuckMe
+options:
+  deploymentTarget:
+    iOS: "17.0"
+  developmentLanguage: zh-Hans
+settings:
+  base:
+    # Swift 5.9 uses Swift 5 language mode, including on Xcode 16+.
+    SWIFT_VERSION: "5.0"
+    CODE_SIGNING_ALLOWED: "NO"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+targets:
+  BuckMeApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: BuckMeApp
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ballking666.buckme
+        INFOPLIST_FILE: BuckMeApp/Info.plist
+        CODE_SIGN_ENTITLEMENTS: BuckMeApp/BuckMeApp.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - target: BuckMeWidget
+        embed: true
+      - sdk: AVFoundation.framework
+      - sdk: CoreHaptics.framework
+      - sdk: CoreMotion.framework
+      - sdk: SwiftData.framework
+      - sdk: AppIntents.framework
+      - sdk: WidgetKit.framework
+      - sdk: Charts.framework
+      - sdk: Security.framework
+    scheme:
+      testTargets:
+        - BuckMeTests
+  BuckMeWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: BuckMeWidget
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+      - BuckMeApp/Design/BuckMeDesign.swift
+      - BuckMeApp/Design/BuckMeMascotView.swift
+      - BuckMeApp/Data/BuckMeWidgetSnapshot.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ballking666.buckme.widget
+        INFOPLIST_FILE: BuckMeWidget/Info.plist
+        CODE_SIGN_ENTITLEMENTS: BuckMeWidget/BuckMeWidget.entitlements
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        SKIP_INSTALL: "YES"
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+  BuckMeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [BuckMeTests]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ballking666.buckme.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/BuckMeApp.app/BuckMeApp"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: BuckMeApp
