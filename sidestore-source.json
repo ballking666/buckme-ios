@@ -1,0 +1,36 @@
+{
+  "name": "buckme 更新源",
+  "identifier": "com.ballking666.buckme.source.ballking666.buckme-ios",
+  "sourceURL": "https://github.com/ballking666/buckme-ios/releases/latest/download/sidestore-source.json",
+  "apps": [
+    {
+      "name": "buckme",
+      "bundleIdentifier": "com.ballking666.buckme",
+      "developerName": "buckme",
+      "localizedDescription": "一本随身小账。奶茶、通勤、家教收入，连同攒给 Mac 的那笔钱，都有自己的位置。",
+      "iconURL": "https://raw.githubusercontent.com/ballking666/buckme-ios/f1374c617128730b9110df9a3b44590ca42f8035/ios/BuckMeApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "tintColor": "6228BA",
+      "appPermissions": {
+        "entitlements": [
+          "com.apple.security.application-groups"
+        ],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "连接你填写的局域网服务器，让手机和电脑共用一本账。",
+          "NSMotionUsageDescription": "轻轻转动手机，看看金库里的水面晃一晃。"
+        }
+      },
+      "versions": [
+        {
+          "version": "1.0.3",
+          "buildVersion": "3",
+          "date": "2026-12-03T16:50:08Z",
+          "downloadURL": "https://github.com/ballking666/buckme-ios/releases/download/v1.0.3/BuckMe.ipa",
+          "size": 901727,
+          "sha256": "598cb016916417280f66db12596f1195fd31a943287a15eb05eccaa7baeff700",
+          "minOSVersion": "17.0"
+        }
+      ]
+    }
+  ],
+  "news": []
+}
