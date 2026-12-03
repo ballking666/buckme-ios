@@ -54,19 +54,19 @@ struct QuickLogView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
                         header
                         terminal
                         categoryGrid
                     }
-                    .padding(.horizontal, 16).padding(.bottom, 8)
+                    .padding(.horizontal, 16).padding(.bottom, 10)
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .scrollDismissesKeyboard(.interactively)
-                noteAndDate.padding(.horizontal, 16).padding(.vertical, 5)
+                noteAndDate.padding(.horizontal, 16).padding(.vertical, 6)
                 if !editingNote { keypad }
             }
-            .background(BuckMeTheme.canvas)
+            .background(BuckMeTheme.canvas.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
@@ -259,7 +259,7 @@ struct QuickLogView: View {
             Text(title).font(.caption2.weight(selected ? .bold : .medium))
                 .foregroundStyle(BuckMeTheme.ink).lineLimit(1).minimumScaleFactor(0.7)
         }
-        .frame(maxWidth: .infinity, minHeight: 48)
+        .frame(maxWidth: .infinity, minHeight: 54)
         .background {
             ZStack {
                 shape.fill(selected ? BuckMeTheme.cardElevated : BuckMeTheme.card)
@@ -323,7 +323,7 @@ struct QuickLogView: View {
                     Text(key).font(primary ? .headline : .system(.title3, design: .rounded, weight: .bold).monospacedDigit())
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: 50)
+            .frame(maxWidth: .infinity, minHeight: 52)
             .foregroundStyle(primary ? .white : (symbol == nil ? BuckMeTheme.ink : BuckMeTheme.purpleDark))
             .background {
                 if primary { shape.fill(BuckMeTheme.heroGradient) }

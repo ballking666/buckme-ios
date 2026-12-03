@@ -145,7 +145,7 @@ struct VaultView: View {
             Text("这次存多少").font(.subheadline.weight(.semibold))
             HStack(spacing: 5) {
                 ForEach([Int64(10_000), 30_000, 50_000], id: \.self) { cents in
-                    amountButton(CurrencyFormat.groupedYuan(cents, signed: true), value: cents)
+                    amountButton("+" + CurrencyFormat.shortYuan(cents), value: cents)
                 }
                 amountButton("自定义", value: nil)
             }
