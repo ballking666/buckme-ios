@@ -229,6 +229,34 @@ final class BuckMeCoreTests: XCTestCase {
         XCTAssertEqual(CurrencyFormat.yuan(.min), "-¥92233720368547758.08")
     }
 
+    func testGroupedYuanKeepsExactCentsAndGroupsWholeYuan() {
+        XCTAssertEqual(CurrencyFormat.groupedYuan(1), "¥0.01")
+        XCTAssertEqual(CurrencyFormat.groupedYuan(99_999), "¥999.99")
+        XCTAssertEqual(CurrencyFormat.groupedYuan(100_000), "¥1,000.00")
+        XCTAssertEqual(CurrencyFormat.groupedYuan(1_180_000), "¥11,800.00")
+        XCTAssertEqual(CurrencyFormat.groupedYuan(-168_290), "-¥1,682.90")
+        XCTAssertEqual(CurrencyFormat.groupedYuan(30_000, signed: true), "+¥300.00")
+        XCTAssertEqual(CurrencyFormat.groupedYuan(-1, signed: true), "-¥0.01")
+        XCTAssertEqual(CurrencyFormat.groupedYuan(0, signed: true), "¥0.00")
+        XCTAssertEqual(CurrencyFormat.groupedYuan(.min), "-¥92,233,720,368,547,758.08")
+        XCTAssertEqual(CurrencyFormat.groupedYuan(.max), "¥92,233,720,368,547,758.07")
+    }
+
+    func testSoundPadsHaveDistinctSymbolsAndMatchingMascotMoods() {
+        let symbols = BuckMeCue.allCases.map(\.symbolName)
+        XCTAssertTrue(symbols.allSatisfy { !$0.isEmpty })
+        XCTAssertEqual(Set(symbols).count, BuckMeCue.allCases.count)
+        let expected: [BuckMeCue: BuckMeMood] = [
+            .keypadTick: .hopeful, .keypadBack: .hopeful, .categoryDetent: .hopeful,
+            .expenseConfirm: .hopeful, .incomeConfirm: .proud, .vaultPourStart: .hopeful,
+            .vaultLockSnap: .proud, .budgetWall: .shocked, .lockWarnTick: .crying,
+            .undoSnap: .glum, .milestoneBurst: .celebrating
+        ]
+        XCTAssertEqual(expected.count, BuckMeCue.allCases.count)
+        for cue in BuckMeCue.allCases { XCTAssertEqual(cue.mascotMood, expected[cue]) }
+        XCTAssertEqual(Set(BuckMeCue.allCases.map(\.mascotMood)), Set(BuckMeMood.allCases))
+    }
+
     @MainActor
     private func row(_ type: BuckMeTxType, _ cents: Int64, synced: Bool = false) -> BuckMeTransaction {
         BuckMeTransaction(typeRaw: type.rawValue, amountCents: cents,

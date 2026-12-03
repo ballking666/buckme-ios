@@ -17,7 +17,10 @@ struct SettingsView: View {
     @State private var loaded = false
     @State private var testing = false
     @State private var connectionMessage: String?
+    @State private var connectionOK: Bool?
     @State private var taglineIndex: Int?
+    @State private var selectedCue: BuckMeCue?
+    @State private var auditionCount = 0
 
     private let taglines = [
         "钱没长腿。上次也是你点的付款。",
@@ -26,71 +29,39 @@ struct SettingsView: View {
     ]
 
     var body: some View {
-        Form {
-            Section("触感与声音") {
-                VStack(alignment: .leading) {
-                    Text("按键手感").font(.subheadline)
-                    Picker("按键手感", selection: $haptics.hapticLevel) {
-                        ForEach(HapticLevel.allCases) { Text(hapticName($0)).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14, pinnedViews: [.sectionHeaders]) {
+                Section {
+                    levels
+                    soundboard
+                } header: {
+                    enginePanel.padding(.vertical, 4).background(BuckMeTheme.canvas)
                 }
-                VStack(alignment: .leading) {
-                    Text("提示音量").font(.subheadline)
-                    Picker("提示音量", selection: $haptics.soundLevel) {
-                        ForEach(SoundLevel.allCases) { Text(soundName($0)).tag($0) }
+                budgetCard
+                syncSection
+                controlCard("数据备份", symbol: "externaldrive.fill") {
+                    ShareLink(item: backup(.csv), preview: SharePreview("buckme 账单.csv")) {
+                        Label("导出账单表格（CSV）", systemImage: "tablecells")
                     }
-                    .pickerStyle(.segmented)
-                }
-            }
-            Section("试音台") {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 8) {
-                    ForEach(BuckMeCue.allCases) { cue in
-                        Button { haptics.play(cue) } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Label(cue.titleZh, systemImage: "waveform").font(.caption.bold())
-                                Text(cue.subtitleZh).font(.caption2).foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.borderless)
+                    Divider()
+                    ShareLink(item: backup(.json), preview: SharePreview("buckme 账本.json")) {
+                        Label("导出完整账本（JSON）", systemImage: "square.and.arrow.up")
                     }
                 }
-            }
-            Section("月度软预算") {
-                LabeledContent("预算（元）") {
-                    TextField("3000.00", text: $budget).keyboardType(.decimalPad)
-                        .multilineTextAlignment(.trailing).accessibilityLabel("每月预算金额")
-                }
-                Button("保存预算") {
-                    guard let cents = LedgerAmount.cents(budget, allowZero: true) else { return }
-                    sync.saveMonthlyBudget(cents)
-                    budget = LedgerAmount.editableYuan(sync.config.monthlyBudgetCents)
-                    LedgerBook.refreshSnapshot(in: context)
-                    Task { await LedgerBook.syncIfConfigured(in: context) }
-                }
-                .disabled(LedgerAmount.cents(budget, allowZero: true) == nil
-                          || LedgerAmount.cents(budget, allowZero: true) == sync.config.monthlyBudgetCents)
-                NavigationLink("管理分类") { CategoryManagerView() }
-            }
-            syncSection
-            Section("数据备份") {
-                ShareLink(item: backup(.csv), preview: SharePreview("buckme 账单.csv")) {
-                    Label("导出账单表格（CSV）", systemImage: "tablecells")
-                }
-                ShareLink(item: backup(.json), preview: SharePreview("buckme 账本.json")) {
-                    Label("导出完整账本（JSON）", systemImage: "square.and.arrow.up")
+                controlCard("全福银行免责声明", symbol: "building.columns.fill") {
+                    Button("关于 buckme（全福银行推荐替代品）") {
+                        taglineIndex = ((taglineIndex ?? -1) + 1) % taglines.count
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    Text(taglineIndex.map { taglines[$0] } ?? "本行负责记账。月底是谁点的外卖，本行概不负责。")
+                        .font(.footnote).foregroundStyle(BuckMeTheme.muted)
                 }
             }
-            Section {
-                Button("关于 buckme（全福银行推荐替代品）") {
-                    taglineIndex = ((taglineIndex ?? -1) + 1) % taglines.count
-                }
-                .font(.footnote)
-                if let taglineIndex { Text(taglines[taglineIndex]).font(.footnote).foregroundStyle(.secondary) }
-            }
+            .padding(16)
         }
+        .scrollDismissesKeyboard(.interactively)
+        .background(BuckMeTheme.canvas)
+        .tint(BuckMeTheme.purpleDark)
         .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
         .onAppear {
@@ -105,12 +76,165 @@ struct SettingsView: View {
         }
     }
 
+    private var enginePanel: some View {
+        BuckMeHeroCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    BuckMeMascotView(mood: selectedCue?.mascotMood ?? .hopeful, size: 58)
+                        .id(auditionCount).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("buckme · 声触实验室", systemImage: "waveform")
+                            .font(.caption2.weight(.semibold)).foregroundStyle(.white.opacity(0.85))
+                        Text(selectedCue?.titleZh ?? "声触引擎已就位")
+                            .font(.system(.title3, design: .rounded, weight: .heavy))
+                        Text(selectedCue?.subtitleZh ?? "48kHz 同频").font(.caption)
+                    }
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 5) {
+                    statusChip("手感 · \(haptics.hapticLevel.titleZh)")
+                    statusChip("音量 · \(haptics.soundLevel.titleZh)")
+                    statusChip(syncStatus.title)
+                }
+            }
+        }
+    }
+
+    private func statusChip(_ text: String) -> some View {
+        Text(text).font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.75)
+            .buckMeHeroCapsule()
+    }
+
+    private func controlCard<Content: View>(_ title: String, symbol: String,
+                                             @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(title, systemImage: symbol).font(.headline).foregroundStyle(BuckMeTheme.ink)
+                .accessibilityAddTraits(.isHeader)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14).foregroundStyle(BuckMeTheme.ink)
+        .background(BuckMeTheme.card, in: RoundedRectangle(cornerRadius: 17))
+        .overlay { RoundedRectangle(cornerRadius: 17).strokeBorder(BuckMeTheme.border, lineWidth: 0.75) }
+    }
+
+    private var levels: some View {
+        controlCard("手感与音量", symbol: "slider.horizontal.3") {
+            Text("按键手感").font(.subheadline.weight(.medium))
+            Picker("按键手感", selection: $haptics.hapticLevel) {
+                ForEach(HapticLevel.allCases) { Text($0.titleZh).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            Text("提示音量").font(.subheadline.weight(.medium))
+            Picker("提示音量", selection: $haptics.soundLevel) {
+                ForEach(SoundLevel.allCases) { Text($0.titleZh).tag($0) }
+            }
+            .pickerStyle(.segmented)
+        }
+    }
+
+    private var soundboard: some View {
+        controlCard("声触试音台", symbol: "square.grid.2x2.fill") {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                ForEach(BuckMeCue.allCases.filter { $0 != .milestoneBurst }) { cue in pad(cue) }
+            }
+            pad(.milestoneBurst)
+        }
+    }
+
+    private func pad(_ cue: BuckMeCue) -> some View {
+        let finale = cue == .milestoneBurst
+        let selected = selectedCue == cue
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Button {
+            selectedCue = cue
+            auditionCount += 1
+            haptics.play(cue)
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: cue.symbolName).font(.subheadline.bold())
+                    .frame(width: 29, height: 29)
+                    .foregroundStyle(finale ? .white : BuckMeTheme.purpleDark)
+                    .background(finale ? .white.opacity(0.17) : BuckMeTheme.keypadOperator, in: Circle())
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(cue.titleZh).font(.subheadline.bold())
+                    Text(cue.subtitleZh).font(.caption2)
+                        .foregroundStyle(finale ? .white.opacity(0.86) : BuckMeTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if finale {
+                    Spacer(minLength: 0)
+                    Image(systemName: "waveform").font(.title2).foregroundStyle(.white.opacity(0.55))
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 49, alignment: .leading)
+            .padding(8)
+            .foregroundStyle(finale ? .white : BuckMeTheme.ink)
+            .background {
+                if finale { shape.fill(BuckMeTheme.heroGradient) }
+                else { shape.fill(selected ? BuckMeTheme.keypadOperator : BuckMeTheme.cardElevated) }
+            }
+            .overlay {
+                shape.strokeBorder(selected ? BuckMeTheme.purpleGlow : (finale ? .white.opacity(0.4) : BuckMeTheme.border),
+                                   lineWidth: selected ? 2 : 0.8)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(BuckMePressStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var budgetCard: some View {
+        controlCard("月度软预算", symbol: "yensign.circle") {
+            LabeledContent("预算（元）") {
+                TextField("3000.00", text: $budget).keyboardType(.decimalPad)
+                    .multilineTextAlignment(.trailing).accessibilityLabel("每月预算金额")
+            }
+            Button("保存预算") {
+                guard let cents = LedgerAmount.cents(budget, allowZero: true) else { return }
+                sync.saveMonthlyBudget(cents)
+                budget = LedgerAmount.editableYuan(sync.config.monthlyBudgetCents)
+                LedgerBook.refreshSnapshot(in: context)
+                Task { await LedgerBook.syncIfConfigured(in: context) }
+            }
+            .disabled(LedgerAmount.cents(budget, allowZero: true) == nil
+                      || LedgerAmount.cents(budget, allowZero: true) == sync.config.monthlyBudgetCents)
+            Divider()
+            NavigationLink { CategoryManagerView() } label: {
+                HStack {
+                    Label("管理分类", systemImage: "square.grid.2x2")
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption)
+                }
+                .contentShape(Rectangle())
+            }
+        }
+    }
+
+    private var syncStatus: (title: String, color: Color) {
+        if testing { return ("测试中", BuckMeTheme.purple) }
+        if sync.isSyncing { return ("同步中", BuckMeTheme.purple) }
+        if sync.config.baseURLString.isEmpty { return ("同步未配置", BuckMeTheme.muted) }
+        if let connectionOK {
+            return connectionOK ? ("测试已连通", BuckMeTheme.success) : ("连接失败", BuckMeTheme.danger)
+        }
+        return ("同步已配置", BuckMeTheme.purple)
+    }
+
     private var syncSection: some View {
-        Section {
+        controlCard("双端同步", symbol: "arrow.triangle.2.circlepath") {
+            HStack(spacing: 6) {
+                Circle().fill(syncStatus.color).frame(width: 8, height: 8)
+                Text(syncStatus.title).font(.caption.weight(.semibold))
+            }
+            Text("同一网络填电脑的局域网地址，出门用隧道或云端地址。令牌保存在本机钥匙串。")
+                .font(.footnote).foregroundStyle(BuckMeTheme.muted)
             TextField("服务器地址", text: $address).keyboardType(.URL)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .textFieldStyle(.roundedBorder)
             SecureField("访问令牌", text: Binding(get: { token }, set: { token = $0; editedToken = true }))
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .textFieldStyle(.roundedBorder)
             Button("保存同步设置") { _ = saveConnection() }
             HStack {
                 Button(testing ? "正在测试…" : "测试连接") {
@@ -119,8 +243,12 @@ struct SettingsView: View {
                     Task {
                         defer { testing = false }
                         switch await sync.testConnection() {
-                        case let .success(message): connectionMessage = message
-                        case .failure: connectionMessage = "连接失败，请检查地址、令牌和网络"
+                        case let .success(message):
+                            connectionOK = true
+                            connectionMessage = message
+                        case .failure:
+                            connectionOK = false
+                            connectionMessage = "连接失败，请检查地址、令牌和网络"
                         }
                     }
                 }
@@ -131,17 +259,13 @@ struct SettingsView: View {
                     Task { await LedgerBook.syncIfConfigured(in: context) }
                 }
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.bordered)
             .disabled(testing || sync.isSyncing || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             if let connectionMessage { Text(connectionMessage).font(.footnote) }
             if !sync.lastStatusMessage.isEmpty {
-                Text(sync.lastStatusMessage).font(.footnote).foregroundStyle(.secondary)
+                Text(sync.lastStatusMessage).font(.footnote).foregroundStyle(BuckMeTheme.muted)
             }
             LabeledContent("上次同步", value: lastSync).font(.footnote)
-        } header: {
-            Text("双端同步")
-        } footer: {
-            Text("填入电脑的局域网地址、隧道地址或云端地址。访问令牌保存在本机钥匙串中。")
         }
     }
 
@@ -154,6 +278,7 @@ struct SettingsView: View {
     }
 
     private func saveConnection() -> Bool {
+        connectionOK = nil
         var url = address.trimmingCharacters(in: .whitespacesAndNewlines)
         while url.hasSuffix("/") { url.removeLast() }
         if !url.isEmpty {
@@ -184,23 +309,6 @@ struct SettingsView: View {
         address = url
         connectionMessage = url.isEmpty ? "已关闭双端同步" : "同步设置已保存"
         return true
-    }
-
-    private func hapticName(_ level: HapticLevel) -> String {
-        switch level {
-        case .full: return "满血"
-        case .crisp: return "清脆"
-        case .soft: return "柔和"
-        case .off: return "静音"
-        }
-    }
-
-    private func soundName(_ level: SoundLevel) -> String {
-        switch level {
-        case .normal: return "适中"
-        case .subtle: return "轻柔"
-        case .off: return "静音"
-        }
     }
 
     private func backup(_ format: LedgerBackup.Format) -> LedgerBackup {

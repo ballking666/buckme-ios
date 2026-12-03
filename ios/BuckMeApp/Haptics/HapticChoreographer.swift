@@ -53,6 +53,33 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
     var subtitleZh: String { details.subtitle }
     fileprivate var filename: String { details.file }
 
+    var symbolName: String {
+        switch self {
+        case .keypadTick: return "number"
+        case .keypadBack: return "delete.left"
+        case .categoryDetent: return "dial.medium"
+        case .expenseConfirm: return "bag.badge.minus"
+        case .incomeConfirm: return "yensign.circle"
+        case .vaultPourStart: return "drop.fill"
+        case .vaultLockSnap: return "lock.shield.fill"
+        case .budgetWall: return "exclamationmark.triangle.fill"
+        case .lockWarnTick: return "lock.rotation"
+        case .undoSnap: return "arrow.uturn.backward"
+        case .milestoneBurst: return "sparkles"
+        }
+    }
+
+    var mascotMood: BuckMeMood {
+        switch self {
+        case .budgetWall: return .shocked
+        case .lockWarnTick: return .crying
+        case .milestoneBurst: return .celebrating
+        case .incomeConfirm, .vaultLockSnap: return .proud
+        case .undoSnap: return .glum
+        case .keypadTick, .keypadBack, .categoryDetent, .expenseConfirm, .vaultPourStart: return .hopeful
+        }
+    }
+
     private var details: (file: String, title: String, subtitle: String) {
         switch self {
         case .keypadTick: return ("keypad_tick", "敲数字", "键帽轻轻落下")

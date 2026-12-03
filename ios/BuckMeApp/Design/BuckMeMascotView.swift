@@ -5,6 +5,7 @@ struct BuckMeMascotView: View {
     var coinCount: Int = 1
     var size: CGFloat = 96
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @State private var lifted = false
 
     init(mood: BuckMeMood, coinCount: Int = 1, size: CGFloat = 96) {
@@ -53,7 +54,8 @@ struct BuckMeMascotView: View {
             p.addQuadCurve(to: end, control: middle)
             ctx.stroke(p, with: .color(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
         }
-        ctx.fill(ellipse(60, 105, 34, 6), with: .color(BuckMeTheme.ink.opacity(0.14)))
+        let shadow = colorScheme == .dark ? Color.black.opacity(0.38) : BuckMeTheme.ink.opacity(0.14)
+        ctx.fill(ellipse(60, 105, 34, 6), with: .color(shadow))
         var side = Path()
         side.move(to: pt(36, 22))
         side.addCurve(to: pt(47, 21), control1: pt(37, 16), control2: pt(45, 15))

@@ -15,8 +15,11 @@ struct QuickLogView: View {
     @State private var customDate: Date?
     @State private var showsDate = false
     @State private var showsSettings = false
+    @State private var showsCategories = false
     @State private var notice: Notice?
     @FocusState private var editingNote: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private static let keySymbols = ["⌫": "delete.left", "+": "plus", "-": "minus", "=": "equal"]
 
     private struct Notice: Identifiable {
         let id = UUID()
@@ -49,28 +52,18 @@ struct QuickLogView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    header
-                    budgetBar
-                    Picker("收支类型", selection: $type) {
-                        Text("支出").tag(BuckMeTxType.expense)
-                        Text("收入").tag(BuckMeTxType.income)
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        header
+                        terminal
+                        categoryGrid
                     }
-                    .pickerStyle(.segmented)
-                    .onChange(of: type) { _, _ in
-                        categoryID = nil
-                        HapticChoreographer.shared.play(.categoryDetent)
-                    }
-                    amountDisplay
-                    categoryGrid
-                    noteAndDate
+                    .padding(.horizontal, 16).padding(.bottom, 8)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollDismissesKeyboard(.interactively)
+                noteAndDate.padding(.horizontal, 16).padding(.vertical, 5)
                 if !editingNote { keypad }
             }
             .background(BuckMeTheme.canvas)
@@ -86,7 +79,7 @@ struct QuickLogView: View {
                     Text(notice.text)
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 16).padding(.vertical, 10)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(BuckMeTheme.canvas)
                         .background(BuckMeTheme.ink, in: Capsule())
                         .padding(.top, 4)
                         .id(notice.id)
@@ -100,6 +93,14 @@ struct QuickLogView: View {
                 withAnimation { notice = nil }
             }
             .sheet(isPresented: $showsSettings) { NavigationStack { SettingsView() } }
+            .sheet(isPresented: $showsCategories) {
+                NavigationStack {
+                    CategoryManagerView()
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) { Button("关闭") { showsCategories = false } }
+                        }
+                }
+            }
             .sheet(isPresented: $showsDate) {
                 NavigationStack {
                     DatePicker("记账日期", selection: Binding(get: { date }, set: {
@@ -120,6 +121,7 @@ struct QuickLogView: View {
             guard url.scheme?.lowercased() == "buckme", url.host?.lowercased() == "quick-add" else { return }
             editingNote = false
             showsSettings = false
+            showsCategories = false
             showsDate = false
         }
     }
@@ -138,127 +140,202 @@ struct QuickLogView: View {
         }
     }
 
-    private var budgetBar: some View {
+    private var terminal: some View {
         let budget = sync.config.monthlyBudgetCents
-        let profile = BuckMeLedgerService.riskProfile(monthExpenseCents: projectedSpend, budgetCents: budget)
-        let color = profile.isOverBudget ? BuckMeTheme.danger : BuckMeTheme.purple
-        return HStack(spacing: 10) {
-            BuckMeMascotView(mood: profile.mood, size: 40)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("本月预算").font(.caption2.weight(.medium))
-                    Spacer()
-                    Text("\(CurrencyFormat.yuan(projectedSpend)) / \(CurrencyFormat.yuan(budget))")
-                        .font(.caption2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
+        let projected = projectedSpend
+        let risk = BuckMeLedgerService.riskProfile(monthExpenseCents: projected, budgetCents: budget)
+        return BuckMeHeroCard(padding: 14) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 2) {
+                        typeButton(.expense, title: "支出")
+                        typeButton(.income, title: "收入")
+                    }
+                    .padding(3).background(.black.opacity(0.20), in: Capsule())
+                    Spacer(minLength: 0)
+                    if engine.currentCents >= 100_000 {
+                        HStack(spacing: 2) {
+                            Image(systemName: "bolt.fill")
+                                .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+                            Text("大额直付")
+                        }
+                        .font(.caption2.bold()).foregroundStyle(Color(hex: "#FFE2A1"))
+                        .fixedSize()
+                    }
+                    if let category = selection {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color(hex: category.colorHex)).frame(width: 8, height: 8)
+                                .overlay { Circle().strokeBorder(.white.opacity(0.65), lineWidth: 0.75) }
+                            Image(systemName: category.icon)
+                            Text(category.name).lineLimit(1)
+                        }
+                        .font(.caption.weight(.semibold)).buckMeHeroCapsule()
+                    }
                 }
-                .foregroundStyle(BuckMeTheme.muted)
-                ProgressView(value: min(Double(projectedSpend) / Double(max(budget, 1)), 1))
-                    .tint(color)
-                Text(profile.title).font(.caption.weight(.semibold)).foregroundStyle(BuckMeTheme.ink)
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        if hasOperator {
+                            Text(engine.expression.replacingOccurrences(of: "+", with: " + ")
+                                .replacingOccurrences(of: "-", with: " − "))
+                                .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.85))
+                                .lineLimit(1).minimumScaleFactor(0.65)
+                        }
+                        Text(displayAmount)
+                            .font(.system(size: 46, weight: .heavy, design: .rounded).monospacedDigit())
+                            .lineLimit(1).minimumScaleFactor(0.48)
+                            .accessibilityLabel("金额").accessibilityValue(CurrencyFormat.groupedYuan(engine.currentCents))
+                    }
+                    Spacer(minLength: 2)
+                    BuckMeMascotView(mood: risk.mood, size: 56).accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("本月 \(CurrencyFormat.shortYuan(projected)) / \(CurrencyFormat.shortYuan(budget))")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .accessibilityLabel("本月预计支出 \(CurrencyFormat.groupedYuan(projected))，预算 \(CurrencyFormat.groupedYuan(budget))")
+                        Spacer(minLength: 0)
+                    }
+                    BuckMeHeroMeter(value: Double(projected) / Double(max(1, budget)),
+                                    color: risk.mood == .hopeful ? .white : Color(hex: "#FFE2A1"))
+                    Text(risk.title).font(.caption2.weight(.medium))
+                }
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(.black.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
             }
         }
-        .padding(10)
-        .background(BuckMeTheme.card, in: RoundedRectangle(cornerRadius: 14))
-        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(BuckMeTheme.border) }
     }
 
-    private var amountDisplay: some View {
-        HStack(alignment: .lastTextBaseline) {
-            VStack(alignment: .leading, spacing: 0) {
-                if hasOperator {
-                    Text(engine.expression.replacingOccurrences(of: "+", with: " + ")
-                        .replacingOccurrences(of: "-", with: " − "))
-                        .font(.caption.monospacedDigit()).foregroundStyle(BuckMeTheme.muted)
-                        .lineLimit(1).minimumScaleFactor(0.65)
-                }
-                Text(hasOperator ? CurrencyFormat.yuan(engine.currentCents) : "¥" + engine.displayText)
-                    .font(.system(size: 42, weight: .bold, design: .rounded).monospacedDigit())
-                    .lineLimit(1).minimumScaleFactor(0.55)
-                    .foregroundStyle(BuckMeTheme.purpleDark)
-                    .accessibilityLabel("金额")
-                    .accessibilityValue(CurrencyFormat.yuan(engine.currentCents))
-            }
-            Spacer(minLength: 4)
-            if engine.currentCents >= 100_000 { LedgerBadge("大额直付") }
+    private func typeButton(_ kind: BuckMeTxType, title: String) -> some View {
+        let active = type == kind
+        return Button {
+            if type != kind { type = kind; categoryID = nil }
+            HapticChoreographer.shared.play(.categoryDetent)
+        } label: {
+            Text(title).font(.caption.bold())
+                .foregroundStyle(active ? BuckMeTheme.heroStart : .white)
+                .frame(minWidth: 42, minHeight: 27)
+                .background(active ? Color.white : .clear, in: Capsule())
         }
+        .buttonStyle(.plain).accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private var displayAmount: String {
+        if hasOperator { return CurrencyFormat.groupedYuan(engine.currentCents) }
+        let input = engine.displayText
+        return input.hasPrefix("-") ? "-¥" + String(input.dropFirst()) : "¥" + input
     }
 
     private var categoryGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 5) {
-            ForEach(choices, id: \.id) { category in
-                let selected = selection?.id == category.id
+        let active = choices
+        let selectedID = selection?.id
+        let columns = type == .income ? min(5, active.count + 1) : 5
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
+            ForEach(active, id: \.id) { category in
+                let selected = selectedID == category.id
                 Button {
                     categoryID = category.id
                     HapticChoreographer.shared.play(.categoryDetent)
                 } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: category.icon).font(.body)
-                        Text(category.name).font(.caption).lineLimit(1).minimumScaleFactor(0.75)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .foregroundStyle(selected ? BuckMeTheme.purpleDark : BuckMeTheme.ink)
-                    .background(selected ? BuckMeTheme.purple.opacity(0.11) : BuckMeTheme.card,
-                                in: RoundedRectangle(cornerRadius: 10))
-                    .overlay {
-                        if selected { RoundedRectangle(cornerRadius: 10).strokeBorder(BuckMeTheme.purple.opacity(0.5)) }
-                    }
+                    categoryTile(category.name, icon: category.icon, color: Color(hex: category.colorHex), selected: selected)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(BuckMePressStyle())
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
-        }
-        .frame(minHeight: 44)
-        .overlay {
-            if choices.isEmpty {
-                Button("去设置里添加分类") { showsSettings = true }.font(.caption)
+            Button {
+                editingNote = false
+                showsCategories = true
+                HapticChoreographer.shared.play(.categoryDetent)
+            } label: {
+                categoryTile("管理", icon: "slider.horizontal.3", color: BuckMeTheme.muted, selected: false)
             }
+            .buttonStyle(BuckMePressStyle()).accessibilityLabel("管理分类")
         }
     }
 
+    private func categoryTile(_ title: String, icon: String, color: Color, selected: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        return VStack(spacing: 4) {
+            Image(systemName: icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(color)
+            Text(title).font(.caption2.weight(selected ? .bold : .medium))
+                .foregroundStyle(BuckMeTheme.ink).lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, minHeight: 48)
+        .background {
+            ZStack {
+                shape.fill(selected ? BuckMeTheme.cardElevated : BuckMeTheme.card)
+                if selected { shape.fill(color.opacity(0.15)) }
+            }
+        }
+        .overlay { shape.strokeBorder(selected ? color : BuckMeTheme.border, lineWidth: selected ? 1.5 : 0.75) }
+        .overlay(alignment: .topTrailing) {
+            if selected {
+                Image(systemName: "checkmark").font(.system(size: 8, weight: .heavy))
+                    .foregroundStyle(BuckMeTheme.ink).padding(5)
+            }
+        }
+        .shadow(color: selected ? color.opacity(0.24) : .clear, radius: 3, y: 2)
+    }
+
     private var noteAndDate: some View {
-        HStack {
+        HStack(spacing: 8) {
             Image(systemName: "pencil.line").foregroundStyle(BuckMeTheme.muted)
             TextField("备注（选填）", text: $note, prompt: Text("备注（选填）").foregroundColor(BuckMeTheme.muted))
                 .foregroundStyle(BuckMeTheme.ink)
                 .focused($editingNote).submitLabel(.done)
                 .onSubmit { editingNote = false }
-            Divider().frame(height: 18)
             Button {
                 editingNote = false
                 showsDate = true
             } label: {
                 Label(Calendar.current.isDateInToday(date) ? "今天" : date.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN"))),
                       systemImage: "calendar")
-                    .font(.caption.weight(.semibold)).frame(minHeight: 44)
+                    .font(.caption.weight(.semibold)).padding(.horizontal, 10).padding(.vertical, 6)
+                    .foregroundStyle(BuckMeTheme.purpleDark).background(BuckMeTheme.keypadOperator, in: Capsule())
+                    .frame(minHeight: 44)
             }
-            .accessibilityLabel("选择记账日期")
+            .buttonStyle(.plain).accessibilityLabel("选择记账日期")
         }
-        .font(.subheadline)
-        .padding(.horizontal, 12)
-        .background(BuckMeTheme.card, in: RoundedRectangle(cornerRadius: 12))
+        .font(.subheadline).padding(.leading, 12).padding(.trailing, 7)
+        .background(BuckMeTheme.card, in: Capsule())
+        .overlay { Capsule().strokeBorder(BuckMeTheme.border, lineWidth: 0.75).allowsHitTesting(false) }
     }
 
     private var keypad: some View {
         let keys = ["7", "8", "9", "⌫", "4", "5", "6", "+", "1", "2", "3", "-", ".", "0", "00", hasOperator ? "=" : "记一笔"]
-        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 4), spacing: 6) {
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 4), spacing: 7) {
             ForEach(keys, id: \.self) { key in
-                let action = key == "记一笔" || key == "="
-                Button { tap(key) } label: {
-                    Text(key)
-                        .font(action ? .headline : .title3.weight(.semibold).monospacedDigit())
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                        .foregroundStyle(action ? .white : BuckMeTheme.ink)
-                        .background(action ? BuckMeTheme.purple : BuckMeTheme.card, in: RoundedRectangle(cornerRadius: 11))
-                        .overlay { RoundedRectangle(cornerRadius: 11).strokeBorder(BuckMeTheme.border.opacity(action ? 0 : 1)) }
-                }
-                .buttonStyle(.plain)
-                .disabled(key == "记一笔" && (engine.currentCents <= 0 || selection == nil))
-                .accessibilityLabel(key == "⌫" ? "退一格" : key == "=" ? "计算结果" : key)
+                keycap(key)
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 6)
-        .background(BuckMeTheme.canvas)
+        .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 9)
+    }
+
+    private func keycap(_ key: String) -> some View {
+        let primary = key == "记一笔" || key == "="
+        let symbol = Self.keySymbols[key]
+        let disabled = key == "记一笔" && (engine.currentCents <= 0 || selection == nil)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Button { tap(key) } label: {
+            Group {
+                if let symbol {
+                    Image(systemName: symbol).font(.system(size: 18, weight: .semibold))
+                } else {
+                    Text(key).font(primary ? .headline : .system(.title3, design: .rounded, weight: .bold).monospacedDigit())
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .foregroundStyle(primary ? .white : (symbol == nil ? BuckMeTheme.ink : BuckMeTheme.purpleDark))
+            .background {
+                if primary { shape.fill(BuckMeTheme.heroGradient) }
+                else { shape.fill(symbol == nil ? BuckMeTheme.keypadKey : BuckMeTheme.keypadOperator) }
+            }
+            .overlay { shape.strokeBorder(primary ? .white.opacity(0.50) : BuckMeTheme.border, lineWidth: 0.8) }
+            .background { shape.fill(primary ? BuckMeTheme.heroStart : BuckMeTheme.stone).offset(y: 2) }
+            .contentShape(shape)
+        }
+        .buttonStyle(BuckMePressStyle())
+        .disabled(disabled).opacity(disabled ? 0.70 : 1)
+        .accessibilityLabel(key == "⌫" ? "退一格" : key == "=" ? "计算结果" : key)
     }
 
     private func tap(_ key: String) {
@@ -297,9 +374,9 @@ struct QuickLogView: View {
             return
         }
         HapticChoreographer.shared.play(crossedBudget ? .budgetWall : (type == .income ? .incomeConfirm : .expenseConfirm))
-        let signed = CurrencyFormat.yuan(type == .income ? amount : -amount, signed: true)
+        let signed = CurrencyFormat.groupedYuan(type == .income ? amount : -amount, signed: true)
         withAnimation(.easeOut(duration: 0.18)) {
-            notice = Notice(text: crossedBudget ? "全福经理正在摇头 · 已超本月预算" : "已记 \(signed) · \(category.name)")
+            notice = Notice(text: crossedBudget ? "全福银行经理正在摇头 · 已超本月预算" : "已记 \(signed) · \(category.name)")
             engine.clear()
             note = ""
             customDate = nil

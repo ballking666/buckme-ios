@@ -36,16 +36,11 @@ struct VaultView: View {
                     checkingCard
                     VStack(alignment: .leading, spacing: 14) {
                         Text("Mac 储蓄金库").font(.headline)
-                        Text(CurrencyFormat.yuan(balance))
+                        Text(CurrencyFormat.groupedYuan(balance))
                             .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
+                            .lineLimit(1).minimumScaleFactor(0.45)
                             .foregroundStyle(BuckMeTheme.purpleDark)
-                        ZStack(alignment: .bottomTrailing) {
-                            LiquidVaultView(progress: min(1, max(0, Double(balance) / Double(milestones.last?.cents ?? 2_500_000))),
-                                            enableTilt: true, height: 150)
-                            BuckMeMascotView(mood: mood, coinCount: milestones.filter { balance >= $0.cents }.count,
-                                             size: 78)
-                                .padding(6).allowsHitTesting(false).accessibilityHidden(true)
-                        }
+                        tank
                         milestoneBadges
                         Divider()
                         amountPicker
@@ -69,6 +64,7 @@ struct VaultView: View {
                     .padding(.horizontal, 4)
                 }
                 .padding(16)
+                .padding(.bottom, 32)
             }
             .scrollDismissesKeyboard(.interactively)
             .background(BuckMeTheme.canvas)
@@ -78,34 +74,56 @@ struct VaultView: View {
     }
 
     private var checkingCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 7) {
-                BuckMeLogoMark(color: .white, size: 21)
-                Text("buckme · 活期").font(.headline)
-                Spacer()
-                Image(systemName: "wave.3.right").accessibilityHidden(true)
+        let checking = LedgerBook.checkingBalance(in: transactions, tutoringEarned: sync.config.remoteTutoringEarnedCents,
+                                                 tutoringAllocated: sync.config.remoteTutoringAllocatedCents)
+        return BuckMeHeroCard(padding: 19) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 7) {
+                    BuckMeLogoMark(color: .white, size: 21)
+                    Text("buckme · 活期").font(.headline)
+                    Spacer()
+                    Image(systemName: "wave.3.right").accessibilityHidden(true)
+                }
+                Text("活期余额").font(.caption).padding(.top, 9)
+                Text(CurrencyFormat.groupedYuan(checking))
+                    .font(.system(size: 32, weight: .heavy, design: .rounded).monospacedDigit())
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                HStack {
+                    Text("家教课费总计")
+                    Spacer()
+                    Text(CurrencyFormat.groupedYuan(sync.config.remoteTutoringEarnedCents)).monospacedDigit()
+                }
+                .font(.footnote.weight(.semibold)).padding(.top, 7)
             }
-            Text("活期余额").font(.caption).padding(.top, 9)
-            Text(CurrencyFormat.yuan(LedgerBook.checkingBalance(in: transactions,
-                tutoringEarned: sync.config.remoteTutoringEarnedCents, tutoringAllocated: sync.config.remoteTutoringAllocatedCents)))
-                .font(.system(size: 32, weight: .heavy, design: .rounded).monospacedDigit())
-                .lineLimit(1).minimumScaleFactor(0.6)
-            HStack {
-                Text("家教课费总计")
-                Spacer()
-                Text(CurrencyFormat.yuan(sync.config.remoteTutoringEarnedCents)).monospacedDigit()
+        }
+    }
+
+    private var tank: some View {
+        let saved = balance
+        let steps = milestones
+        let goal = steps.last?.cents ?? 2_500_000
+        let progress = min(1, max(0, Double(saved) / Double(goal)))
+        let next = steps.first { $0.cents > saved }
+        let caption: String
+        if let next {
+            let (gap, overflow) = next.cents.subtractingReportingOverflow(saved)
+            caption = overflow ? "下一站 \(next.label)" : "距 \(next.label) 还差 \(CurrencyFormat.shortYuan(gap))"
+        } else {
+            caption = "Mac 基金已就位"
+        }
+        return LiquidVaultView(progress: progress, height: 150)
+            .overlay(alignment: .topLeading) {
+                Text("\(Int(progress * 100))% · \(caption)")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(BuckMeTheme.ink).padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay { Capsule().strokeBorder(.white.opacity(0.48), lineWidth: 0.75) }
+                    .padding(12)
             }
-            .font(.footnote.weight(.semibold)).padding(.top, 7)
-        }
-        .foregroundStyle(.white).padding(19)
-        .background {
-            RoundedRectangle(cornerRadius: 20).fill(
-                LinearGradient(colors: [BuckMeTheme.purpleDark, BuckMeTheme.purple, BuckMeTheme.purpleGlow, BuckMeTheme.purpleDark],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-            )
-        }
-        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.8), lineWidth: 1.5) }
-        .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.35)).padding(4) }
+            .overlay(alignment: .bottomTrailing) {
+                BuckMeMascotView(mood: mood, coinCount: steps.filter { saved >= $0.cents }.count, size: 78)
+                    .padding(6).allowsHitTesting(false).accessibilityHidden(true)
+            }
     }
 
     private var milestoneBadges: some View {
@@ -127,7 +145,7 @@ struct VaultView: View {
             Text("这次存多少").font(.subheadline.weight(.semibold))
             HStack(spacing: 5) {
                 ForEach([Int64(10_000), 30_000, 50_000], id: \.self) { cents in
-                    amountButton("+¥\(cents / 100)", value: cents)
+                    amountButton(CurrencyFormat.groupedYuan(cents, signed: true), value: cents)
                 }
                 amountButton("自定义", value: nil)
             }
@@ -165,8 +183,8 @@ struct VaultView: View {
             try LedgerBook.record(.vaultIn, cents: amount, categoryID: "vault_transfer", note: "", in: context)
             let crossed = milestones.last { previous < $0.cents && next >= $0.cents }
             HapticChoreographer.shared.play(crossed == nil ? .vaultLockSnap : .milestoneBurst)
-            status = crossed.map { "已锁进 \(CurrencyFormat.yuan(amount)) · 拿下 \($0.label) 里程碑" }
-                ?? "已锁进 \(CurrencyFormat.yuan(amount))"
+            status = crossed.map { "已锁进 \(CurrencyFormat.groupedYuan(amount)) · 拿下 \($0.label) 里程碑" }
+                ?? "已锁进 \(CurrencyFormat.groupedYuan(amount))"
         } catch { status = "这笔没锁进去，再试一次" }
     }
 
@@ -188,7 +206,7 @@ struct VaultView: View {
                             .font(.subheadline.weight(.semibold))
                     }
                     TextField("取出金额（元）", text: $withdrawal).keyboardType(.decimalPad)
-                } footer: { Text("最多可取 \(CurrencyFormat.yuan(balance))") }
+                } footer: { Text("最多可取 \(CurrencyFormat.groupedYuan(balance))") }
                 if let withdrawalError { Text(withdrawalError).foregroundStyle(BuckMeTheme.danger) }
                 Button("确定取出", role: .destructive) { withdraw() }
                     .disabled(!validWithdrawal)
@@ -216,7 +234,7 @@ struct VaultView: View {
             }
             try LedgerBook.record(.vaultOut, cents: cents, categoryID: "vault_transfer", note: "", in: context)
             HapticChoreographer.shared.play(.undoSnap)
-            status = "已取回 \(CurrencyFormat.yuan(cents)) 到活期"
+            status = "已取回 \(CurrencyFormat.groupedYuan(cents)) 到活期"
             confirmsWithdrawal = false
         } catch { withdrawalError = "这笔没取出来，再试一次" }
     }
@@ -247,9 +265,9 @@ private struct VaultHoldButton: View {
                 .frame(width: 25, height: 25)
                 Text(title).font(.headline)
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(withdrawal ? BuckMeTheme.card : .white)
             .frame(maxWidth: .infinity, minHeight: 50)
-            .background(withdrawal ? BuckMeTheme.danger : BuckMeTheme.purple, in: RoundedRectangle(cornerRadius: 14))
+            .background(withdrawal ? BuckMeTheme.danger : BuckMeTheme.heroMid, in: RoundedRectangle(cornerRadius: 14))
             .opacity(enabled ? 1 : 0.45)
         }
         .contentShape(Rectangle())

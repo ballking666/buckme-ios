@@ -44,6 +44,7 @@ private struct LedgerTimeline: TimelineProvider {
 private struct LedgerWidgetView: View {
     let entry: LedgerEntry
     @Environment(\.widgetFamily) private var family
+    @Environment(\.showsWidgetContainerBackground) private var showsBackground
 
     var body: some View {
         Group {
@@ -55,79 +56,92 @@ private struct LedgerWidgetView: View {
                     Image(systemName: "plus")
                 }
                 .gaugeStyle(.accessoryCircular)
-                .accessibilityLabel("打开记一笔，本月已花 \(CurrencyFormat.yuan(entry.month))")
+                .accessibilityLabel("打开记一笔，本月已花 \(CurrencyFormat.groupedYuan(entry.month))")
             case .accessoryRectangular:
                 VStack(alignment: .leading) {
                     Label("记一笔", systemImage: "plus.circle.fill").font(.headline).widgetAccentable()
-                    Text("今日已花 \(CurrencyFormat.yuan(entry.today))").font(.caption.monospacedDigit())
+                    Text("今日已花 \(CurrencyFormat.groupedYuan(entry.today))").font(.caption.monospacedDigit())
                 }
             case .systemMedium: medium
             default: small
             }
         }
         .widgetURL(URL(string: "buckme://quick-add"))
-        .containerBackground(for: .widget) { BuckMeTheme.canvas }
-    }
-
-    private var brand: some View {
-        HStack(spacing: 4) {
-            BuckMeLogoMark(size: 20)
-            Text(verbatim: "buckme").font(.subheadline.weight(.black))
+        .containerBackground(for: .widget) {
+            if family == .systemSmall {
+                BuckMeTheme.heroGradient
+                    .overlay(alignment: .bottomTrailing) {
+                        BuckMeLogoMark(color: .white.opacity(0.08), size: 106)
+                            .offset(x: 15, y: 16).accessibilityHidden(true)
+                    }
+            } else {
+                BuckMeTheme.canvas
+            }
         }
-        .foregroundStyle(BuckMeTheme.purple).widgetAccentable()
     }
 
-    private var today: some View {
+    private func brand(_ color: Color) -> some View {
+        HStack(spacing: 3) {
+            BuckMeLogoMark(color: color, size: 19).accessibilityHidden(true)
+            Text(verbatim: "buckme").font(.system(.subheadline, design: .rounded, weight: .black))
+        }
+        .foregroundStyle(color).widgetAccentable()
+    }
+
+    private func today(_ color: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("今日已花").font(.caption).foregroundStyle(BuckMeTheme.muted)
-            Text(CurrencyFormat.yuan(entry.today))
-                .font(.system(.title2, design: .rounded, weight: .bold).monospacedDigit())
-                .foregroundStyle(BuckMeTheme.ink).lineLimit(1).minimumScaleFactor(0.6)
+            Text("今日已花").font(.caption.weight(.semibold)).foregroundStyle(color.opacity(0.82))
+            Text(CurrencyFormat.groupedYuan(entry.today))
+                .font(.system(.title, design: .rounded, weight: .heavy).monospacedDigit())
+                .foregroundStyle(color).lineLimit(1).minimumScaleFactor(0.5)
         }
     }
 
     private var small: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            brand
+        let color: Color = showsBackground ? .white : .primary
+        return VStack(alignment: .leading, spacing: 3) {
+            brand(color)
             Spacer(minLength: 1)
-            today
+            today(color)
             Spacer(minLength: 1)
             HStack {
-                Text("Mac 金库")
+                Label("Mac 金库", systemImage: "lock.fill")
                 Spacer(minLength: 2)
-                Text(entry.vaultProgress, format: .percent.precision(.fractionLength(0)))
+                Text(entry.vaultProgress, format: .percent.precision(.fractionLength(0))).monospacedDigit()
             }
-            .font(.caption2.weight(.medium)).foregroundStyle(BuckMeTheme.ink)
-            ProgressView(value: entry.vaultProgress).tint(BuckMeTheme.purple)
+            .font(.caption2.bold()).foregroundStyle(color)
+            BuckMeHeroMeter(value: entry.vaultProgress, color: color)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 
     private var medium: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack { brand; Spacer(minLength: 0); Text("活期").font(.caption2) }
+                brand(BuckMeTheme.purpleDark)
                 Spacer(minLength: 0)
-                today
+                today(BuckMeTheme.ink)
                 Spacer(minLength: 0)
-                Text("本月预算").font(.caption2.weight(.semibold))
+                Text("本月预算").font(.caption2.weight(.semibold)).foregroundStyle(BuckMeTheme.muted)
                 ProgressView(value: entry.budgetProgress)
                     .tint(entry.month > entry.snapshot.budgetCents ? BuckMeTheme.danger : BuckMeTheme.purple)
-                Text("\(CurrencyFormat.yuan(entry.month)) / \(CurrencyFormat.yuan(entry.snapshot.budgetCents))")
-                    .font(.caption2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
+                Text("\(CurrencyFormat.shortYuan(entry.month)) / \(CurrencyFormat.shortYuan(entry.snapshot.budgetCents))")
+                    .font(.caption2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.65)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Divider()
-            VStack(alignment: .leading, spacing: 5) {
-                Label("Mac 金库", systemImage: "lock.fill").font(.caption.bold()).foregroundStyle(BuckMeTheme.purple)
-                Spacer(minLength: 0)
-                Text(CurrencyFormat.yuan(entry.snapshot.macFundCents))
-                    .font(.headline.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
-                Text(entry.snapshot.macFundCents >= entry.nextMilestone ? "里程碑已达成" : "下个里程碑")
-                    .font(.caption2).foregroundStyle(BuckMeTheme.muted)
-                Text(CurrencyFormat.compactMilestone(entry.nextMilestone)).font(.subheadline.bold())
-                ProgressView(value: entry.vaultProgress).tint(BuckMeTheme.purple)
+            BuckMeHeroCard(padding: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label("Mac 金库", systemImage: "lock.fill").font(.caption.bold())
+                    Spacer(minLength: 1)
+                    Text(CurrencyFormat.groupedYuan(entry.snapshot.macFundCents))
+                        .font(.system(.headline, design: .rounded, weight: .heavy).monospacedDigit())
+                        .lineLimit(1).minimumScaleFactor(0.6)
+                    Text(entry.snapshot.macFundCents >= entry.nextMilestone ? "里程碑已达成" :
+                         "下一站 \(CurrencyFormat.compactMilestone(entry.nextMilestone))")
+                        .font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
+                    BuckMeHeroMeter(value: entry.vaultProgress)
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .foregroundStyle(BuckMeTheme.ink)
     }
