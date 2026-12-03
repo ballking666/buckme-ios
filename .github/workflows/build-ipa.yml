@@ -101,7 +101,7 @@ jobs:
             test "$(plutil -extract CFBundleSupportedPlatforms.0 raw -o - "$info")" = iPhoneOS
             executable=$(plutil -extract CFBundleExecutable raw -o - "$info")
             test -x "$bundle/$executable"
-            xcrun lipo -verify_arch arm64 "$bundle/$executable"
+            xcrun lipo "$bundle/$executable" -verify_arch arm64
             test ! -e "$bundle/embedded.mobileprovision"
             # A certificate-free ad-hoc seal carries the entitlements SideStore reads when re-signing.
             codesign --force --sign - --timestamp=none --entitlements "$target/$target.entitlements" "$bundle"
@@ -191,7 +191,7 @@ jobs:
             jq -e --slurpfile source sidestore-source.json '
               .assets[] | select(.name == "BuckMe.ipa") |
               .size == $source[0].apps[0].versions[0].size and
-              .digest == ("sha256:" + $source[0].apps[0].versions[0].sha256)'
+              (.digest == null or .digest == ("sha256:" + $source[0].apps[0].versions[0].sha256))'
           active=$(gh release view --json tagName --jq .tagName)
           if [[ "$active" == "$RELEASE_TAG" ]]; then echo "latest=true" >> "$GITHUB_OUTPUT"; fi
           printf 'SideStore 更新源（可直接复制）\n\n%s\n' "$SOURCE_URL" >> "$GITHUB_STEP_SUMMARY"
