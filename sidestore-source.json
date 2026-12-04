@@ -7,8 +7,8 @@
       "name": "buckme",
       "bundleIdentifier": "com.ballking666.buckme",
       "developerName": "buckme",
-      "localizedDescription": "全福银行推荐替代品。满血 Core Haptics 声触同步、亮暗双模金属紫主卡、重力波浪 Mac 金库与双端同步，0 广告随手记账。",
-      "iconURL": "https://raw.githubusercontent.com/ballking666/buckme-ios/2906253efbec1081cdc2f95908164c3a1667b5ea/ios/BuckMeApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "localizedDescription": "零广告原生私人记账本。支持 Core Haptics 触感音效、亮暗双模、Mac 储蓄金库、操作按钮快捷记账与双端同步。",
+      "iconURL": "https://raw.githubusercontent.com/ballking666/buckme-ios/44557c605641d077aab95f660d73ea2f201304dd/ios/BuckMeApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
       "tintColor": "6228BA",
       "appPermissions": {
         "entitlements": [
@@ -21,12 +21,12 @@
       },
       "versions": [
         {
-          "version": "1.0.4",
-          "buildVersion": "4",
-          "date": "2026-12-03T18:41:02Z",
-          "downloadURL": "https://github.com/ballking666/buckme-ios/releases/download/v1.0.4/BuckMe.ipa",
-          "size": 1096344,
-          "sha256": "e99318c8d909a6d524f6647309a6f9be3f718670d9a6bc4ebcc3f806ec722080",
+          "version": "1.0.5",
+          "buildVersion": "5",
+          "date": "2026-12-04T05:32:58Z",
+          "downloadURL": "https://github.com/ballking666/buckme-ios/releases/download/v1.0.5/BuckMe.ipa",
+          "size": 1132402,
+          "sha256": "a6de8503354f7784d46f54a7f766d3c4cd1d1c80c9aab350e004d475dfba93c5",
           "minOSVersion": "17.0"
         }
       ]
