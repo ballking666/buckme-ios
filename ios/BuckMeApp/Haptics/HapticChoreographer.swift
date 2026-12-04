@@ -12,7 +12,7 @@ enum HapticLevel: String, CaseIterable, Codable, Identifiable {
         case .full: return "满血"
         case .crisp: return "清脆"
         case .soft: return "柔和"
-        case .off: return "静音"
+        case .off: return "关闭"
         }
     }
     fileprivate var gain: Float {
@@ -37,8 +37,8 @@ enum SoundLevel: String, CaseIterable, Codable, Identifiable {
     }
     fileprivate var gain: Float {
         switch self {
-        case .normal: return 1
-        case .subtle: return 0.48
+        case .normal: return 0.90
+        case .subtle: return 0.42
         case .off: return 0
         }
     }
@@ -82,21 +82,21 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
 
     private var details: (file: String, title: String, subtitle: String) {
         switch self {
-        case .keypadTick: return ("keypad_tick", "敲数字", "键帽轻轻落下")
-        case .keypadBack: return ("keypad_back", "退一格", "木头般的一声轻叩")
-        case .categoryDetent: return ("detent_tick", "换分类", "像表冠转过一格")
-        case .expenseConfirm: return ("buckme_chime", "记下支出", "两声玻璃轻响，钱有了去处")
-        case .incomeConfirm: return ("cash_in", "收入到账", "一枚硬币落袋")
-        case .vaultPourStart: return ("vault_pour", "注入金库", "按住，手里的分量慢慢加重")
-        case .vaultLockSnap: return ("vault_lock", "锁好金库", "锁舌咔哒一声归位")
-        case .budgetWall: return ("budget_bonk", "碰到预算线", "弹两下，给钱包提个醒")
-        case .lockWarnTick: return ("lock_warn", "准备开锁", "棘轮又咬紧一格")
-        case .undoSnap: return ("undo_whoosh", "撤销操作", "弹簧松开，退回一步")
-        case .milestoneBurst: return ("milestone_fanfare", "存到里程碑", "四个音，给这一路攒的钱")
+        case .keypadTick: return ("keypad_tick", "敲数字", "短促键帽声")
+        case .keypadBack: return ("keypad_back", "退一格", "低沉回退音")
+        case .categoryDetent: return ("detent_tick", "切分类", "轻巧拨盘音")
+        case .expenseConfirm: return ("buckme_chime", "记下支出", "双音清脆确认")
+        case .incomeConfirm: return ("cash_in", "收入到账", "三音上行提示")
+        case .vaultPourStart: return ("vault_pour", "长按存金库", "持续渐强注水")
+        case .vaultLockSnap: return ("vault_lock", "金库落锁", "清脆锁舌归位")
+        case .budgetWall: return ("budget_bonk", "超出预算", "低频双震提醒")
+        case .lockWarnTick: return ("lock_warn", "破锁预警", "重拍棘轮提示")
+        case .undoSnap: return ("undo_whoosh", "撤销删除", "轻快回弹音")
+        case .milestoneBurst: return ("milestone_fanfare", "达成里程碑", "四音和弦提示")
         }
     }
 
-    // Time, intensity and sharpness. The audio attacks use the same time origin.
+    // Time, intensity and sharpness aligned to each WAV transient.
     fileprivate var strikes: [(TimeInterval, Float, Float)] {
         switch self {
         case .keypadTick: return [(0, 0.52, 0.82)]
@@ -116,27 +116,35 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
 
 @MainActor final class HapticChoreographer: ObservableObject {
     static let shared = HapticChoreographer()
+
     @Published var hapticLevel: HapticLevel {
         didSet {
             UserDefaults.standard.set(hapticLevel.rawValue, forKey: "buckme.hapticLevel")
-            rebuildPlayers()
+            rebuildHapticPlayers()
         }
     }
     @Published var soundLevel: SoundLevel {
         didSet {
             UserDefaults.standard.set(soundLevel.rawValue, forKey: "buckme.soundLevel")
-            rebuildPlayers()
+            if soundLevel == .off { stopAllAudio() }
+        }
+    }
+    @Published var respectSilentMode: Bool {
+        didSet {
+            UserDefaults.standard.set(respectSilentMode, forKey: "buckme.respectSilentMode")
+            configureAudioSession()
         }
     }
 
     private var engine: CHHapticEngine?
-    private var running = false
+    private var hapticsRunning = false
     private var sessionReady = false
-    private var resources: [BuckMeCue: CHHapticAudioResourceID] = [:]
-    private var players: [BuckMeCue: CHHapticPatternPlayer] = [:]
-    private var pouring: CHHapticPatternPlayer?
-    private var fallbackAudio: [BuckMeCue: AVAudioPlayer] = [:]
-    private var fallbackPourStop: Task<Void, Never>?
+    private var hapticPlayers: [BuckMeCue: CHHapticPatternPlayer] = [:]
+    private var pouringHaptic: CHHapticPatternPlayer?
+    private var audioVoices: [BuckMeCue: [AVAudioPlayer]] = [:]
+    private var voiceCursor: [BuckMeCue: Int] = [:]
+    private var pourAudioStop: Task<Void, Never>?
+
     private let light = UIImpactFeedbackGenerator(style: .light)
     private let firm = UIImpactFeedbackGenerator(style: .rigid)
     private let notification = UINotificationFeedbackGenerator()
@@ -147,6 +155,7 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
         let prefs = UserDefaults.standard
         hapticLevel = prefs.string(forKey: "buckme.hapticLevel").flatMap(HapticLevel.init(rawValue:)) ?? .full
         soundLevel = prefs.string(forKey: "buckme.soundLevel").flatMap(SoundLevel.init(rawValue:)) ?? .normal
+        respectSilentMode = prefs.bool(forKey: "buckme.respectSilentMode")
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -163,163 +172,189 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
     }
 
     func prepare() {
-        guard !running else { return }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            // Ambient mixes automatically. Some routes reject an explicit mixing option.
-            do { try session.setCategory(.ambient, options: [.mixWithOthers]) }
-            catch { try session.setCategory(.ambient) }
-            try session.setActive(true)
-            sessionReady = true
-            if supportsHaptics {
-                if engine == nil {
-                    let hardware = try CHHapticEngine(audioSession: session)
-                    hardware.isAutoShutdownEnabled = false
-                    hardware.stoppedHandler = { [weak self] _ in
-                        Task { @MainActor in
-                            guard let self else { return }
-                            self.running = false
-                            self.pouring = nil
-                            if UIApplication.shared.applicationState == .active { self.prepare() }
-                        }
-                    }
-                    hardware.resetHandler = { [weak self] in
-                        Task { @MainActor in
-                            guard let self else { return }
-                            self.running = false
-                            self.resources.removeAll()
-                            self.players.removeAll()
-                            self.pouring = nil
-                            if UIApplication.shared.applicationState == .active { self.prepare() }
-                        }
-                    }
-                    engine = hardware
-                }
-                if let engine {
-                    try engine.start()
-                    for cue in BuckMeCue.allCases where resources[cue] == nil {
-                        if let url = soundURL(cue) {
-                            resources[cue] = try? engine.registerAudioResource(url, options: [:])
-                        }
-                    }
-                    running = true
-                    rebuildPlayers()
-                    return
-                }
-            }
-        } catch { running = false }
-        prepareFallback()
+        configureAudioSession()
+        loadAudioBank()
+        prepareHaptics()
     }
 
-    private func prepareFallback() {
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        let category: AVAudioSession.Category = respectSilentMode ? .ambient : .playback
+        do {
+            do { try session.setCategory(category, mode: .default, options: [.mixWithOthers]) }
+            catch { try session.setCategory(category) }
+            try session.setActive(true)
+            sessionReady = true
+        } catch {
+            sessionReady = false
+        }
+    }
+
+    private func loadAudioBank() {
+        for cue in BuckMeCue.allCases where audioVoices[cue] == nil {
+            guard let url = soundURL(cue) else { continue }
+            let copies = cue == .vaultPourStart ? 1 : 3
+            var bank: [AVAudioPlayer] = []
+            bank.reserveCapacity(copies)
+            for _ in 0..<copies {
+                if let player = try? AVAudioPlayer(contentsOf: url) {
+                    player.prepareToPlay()
+                    bank.append(player)
+                }
+            }
+            if !bank.isEmpty { audioVoices[cue] = bank }
+        }
+    }
+
+    private func prepareHaptics() {
         light.prepare()
         firm.prepare()
         notification.prepare()
-        guard sessionReady else { return }
-        for cue in BuckMeCue.allCases where fallbackAudio[cue] == nil {
-            if let url = soundURL(cue), let player = try? AVAudioPlayer(contentsOf: url) {
-                player.prepareToPlay()
-                fallbackAudio[cue] = player
+        guard supportsHaptics, !hapticsRunning else { return }
+        do {
+            if engine == nil {
+                let hardware = try CHHapticEngine()
+                hardware.playsHapticsOnly = true
+                hardware.isAutoShutdownEnabled = false
+                hardware.stoppedHandler = { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.hapticsRunning = false
+                        self.pouringHaptic = nil
+                        if UIApplication.shared.applicationState == .active { self.prepareHaptics() }
+                    }
+                }
+                hardware.resetHandler = { [weak self] in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.hapticsRunning = false
+                        self.hapticPlayers.removeAll()
+                        self.pouringHaptic = nil
+                        if UIApplication.shared.applicationState == .active { self.prepareHaptics() }
+                    }
+                }
+                engine = hardware
+            }
+            if let engine {
+                try engine.start()
+                hapticsRunning = true
+                rebuildHapticPlayers()
+            }
+        } catch {
+            hapticsRunning = false
+        }
+    }
+
+    private func rebuildHapticPlayers() {
+        stopContinuousHaptic()
+        for player in hapticPlayers.values { try? player.stop(atTime: CHHapticTimeImmediate) }
+        hapticPlayers.removeAll()
+        guard hapticsRunning, let engine, hapticLevel != .off else { return }
+        for cue in BuckMeCue.allCases {
+            if let pattern = try? hapticPattern(for: cue, pourDuration: 0.45) {
+                hapticPlayers[cue] = try? engine.makePlayer(with: pattern)
             }
         }
     }
 
-    private func rebuildPlayers() {
-        stopContinuous()
-        for player in players.values { try? player.stop(atTime: CHHapticTimeImmediate) }
-        if soundLevel == .off { for audio in fallbackAudio.values { audio.stop() } }
-        players.removeAll()
-        guard running, let engine, hapticLevel != .off || soundLevel != .off else { return }
-        for cue in BuckMeCue.allCases where soundLevel == .off || resources[cue] != nil {
-            if let pattern = try? pattern(for: cue, pourDuration: 0.45) {
-                players[cue] = try? engine.makePlayer(with: pattern)
-            }
-        }
-    }
-
-    private func pattern(for cue: BuckMeCue, pourDuration: TimeInterval) throws -> CHHapticPattern {
+    private func hapticPattern(for cue: BuckMeCue, pourDuration: TimeInterval) throws -> CHHapticPattern {
         var events: [CHHapticEvent] = []
         var curves: [CHHapticParameterCurve] = []
-        if soundLevel != .off, let resource = resources[cue] {
-            let volume = CHHapticEventParameter(parameterID: .audioVolume, value: soundLevel.gain)
-            // This initializer creates an .audioCustom event tied to the registered WAV.
-            if cue == .vaultPourStart {
-                events.append(CHHapticEvent(audioResourceID: resource, parameters: [volume],
-                                            relativeTime: 0, duration: min(0.45, pourDuration)))
-            } else {
-                events.append(CHHapticEvent(audioResourceID: resource, parameters: [volume], relativeTime: 0))
-            }
+        for (time, intensity, sharpness) in cue.strikes {
+            events.append(CHHapticEvent(eventType: .hapticTransient, parameters: [
+                .init(parameterID: .hapticIntensity, value: intensity * hapticLevel.gain),
+                .init(parameterID: .hapticSharpness, value: sharpness)
+            ], relativeTime: time))
         }
-        if hapticLevel != .off {
-            for (time, intensity, sharpness) in cue.strikes {
-                events.append(CHHapticEvent(eventType: .hapticTransient, parameters: [
-                    .init(parameterID: .hapticIntensity, value: intensity * hapticLevel.gain),
-                    .init(parameterID: .hapticSharpness, value: sharpness)
-                ], relativeTime: time))
-            }
-            if cue == .vaultPourStart {
-                events.append(CHHapticEvent(eventType: .hapticContinuous, parameters: [
-                    .init(parameterID: .hapticIntensity, value: hapticLevel.gain),
-                    .init(parameterID: .hapticSharpness, value: 0.42)
-                ], relativeTime: 0, duration: pourDuration))
-                curves.append(CHHapticParameterCurve(parameterID: .hapticIntensityControl, controlPoints: [
-                    .init(relativeTime: 0, value: 0.12),
-                    .init(relativeTime: pourDuration * 0.52, value: 0.50),
-                    .init(relativeTime: pourDuration, value: 1)
-                ], relativeTime: 0))
-            }
+        if cue == .vaultPourStart {
+            events.append(CHHapticEvent(eventType: .hapticContinuous, parameters: [
+                .init(parameterID: .hapticIntensity, value: hapticLevel.gain),
+                .init(parameterID: .hapticSharpness, value: 0.42)
+            ], relativeTime: 0, duration: pourDuration))
+            curves.append(CHHapticParameterCurve(parameterID: .hapticIntensityControl, controlPoints: [
+                .init(relativeTime: 0, value: 0.14),
+                .init(relativeTime: pourDuration * 0.52, value: 0.52),
+                .init(relativeTime: pourDuration, value: 1)
+            ], relativeTime: 0))
         }
         return try CHHapticPattern(events: events, parameterCurves: curves)
+    }
+
+    @discardableResult
+    private func playSound(_ cue: BuckMeCue) -> AVAudioPlayer? {
+        guard soundLevel != .off else { return nil }
+        if !sessionReady { configureAudioSession() }
+        if audioVoices[cue] == nil { loadAudioBank() }
+        guard let bank = audioVoices[cue], !bank.isEmpty else { return nil }
+        let idx = (voiceCursor[cue] ?? 0) % bank.count
+        voiceCursor[cue] = idx + 1
+        let player = bank[idx]
+        player.stop()
+        player.currentTime = 0
+        player.volume = soundLevel.gain
+        player.play()
+        return player
+    }
+
+    private func playHaptic(_ cue: BuckMeCue) {
+        guard hapticLevel != .off else { return }
+        if supportsHaptics && !hapticsRunning { prepareHaptics() }
+        if hapticsRunning, let player = hapticPlayers[cue] {
+            do { try player.start(atTime: CHHapticTimeImmediate); return } catch {}
+        }
+        playFallbackHaptic(cue)
     }
 
     func play(_ cue: BuckMeCue) {
         if cue == .vaultPourStart { playVaultPour(duration: 0.45); return }
         guard hapticLevel != .off || soundLevel != .off else { return }
-        if !running && (supportsHaptics || !sessionReady) { prepare() }
-        if running, let player = players[cue] {
-            do { try player.start(atTime: CHHapticTimeImmediate); return } catch {}
-        }
-        playFallback(cue)
+        playSound(cue)
+        playHaptic(cue)
     }
 
     func playVaultPour(duration: TimeInterval) {
         stopContinuous()
         guard duration.isFinite, duration > 0, hapticLevel != .off || soundLevel != .off else { return }
         let length = min(duration, 30)
-        if !running && (supportsHaptics || !sessionReady) { prepare() }
-        if running, let engine, soundLevel == .off || resources[.vaultPourStart] != nil {
-            do {
-                if length == 0.45 { pouring = players[.vaultPourStart] }
-                else { pouring = try engine.makePlayer(with: pattern(for: .vaultPourStart, pourDuration: length)) }
-                if let pouring { try pouring.start(atTime: CHHapticTimeImmediate); return }
-            } catch { pouring = nil }
-        }
-        playFallback(.vaultPourStart)
-        if let audio = fallbackAudio[.vaultPourStart], audio.isPlaying, length < audio.duration {
-            fallbackPourStop = Task { @MainActor in
+        if let player = playSound(.vaultPourStart), length < player.duration {
+            pourAudioStop = Task { @MainActor in
                 do { try await Task.sleep(for: .seconds(length)) } catch { return }
-                audio.stop()
+                player.stop()
             }
         }
+        guard hapticLevel != .off else { return }
+        if supportsHaptics && !hapticsRunning { prepareHaptics() }
+        if hapticsRunning, let engine {
+            do {
+                if length == 0.45 { pouringHaptic = hapticPlayers[.vaultPourStart] }
+                else { pouringHaptic = try engine.makePlayer(with: hapticPattern(for: .vaultPourStart, pourDuration: length)) }
+                if let pouringHaptic { try pouringHaptic.start(atTime: CHHapticTimeImmediate); return }
+            } catch { pouringHaptic = nil }
+        }
+        playFallbackHaptic(.vaultPourStart)
     }
 
     func stopContinuous() {
-        fallbackPourStop?.cancel()
-        fallbackPourStop = nil
-        try? pouring?.stop(atTime: CHHapticTimeImmediate)
-        pouring = nil
-        fallbackAudio[.vaultPourStart]?.stop()
+        pourAudioStop?.cancel()
+        pourAudioStop = nil
+        stopContinuousHaptic()
+        for player in audioVoices[.vaultPourStart] ?? [] { player.stop() }
     }
 
-    private func playFallback(_ cue: BuckMeCue) {
-        if soundLevel != .off && sessionReady {
-            if fallbackAudio[cue] == nil { prepareFallback() }
-            if let audio = fallbackAudio[cue] {
-                audio.currentTime = 0
-                audio.volume = soundLevel.gain
-                audio.play()
-            }
+    private func stopContinuousHaptic() {
+        try? pouringHaptic?.stop(atTime: CHHapticTimeImmediate)
+        pouringHaptic = nil
+    }
+
+    private func stopAllAudio() {
+        pourAudioStop?.cancel()
+        pourAudioStop = nil
+        for bank in audioVoices.values {
+            for player in bank { player.stop() }
         }
+    }
+
+    private func playFallbackHaptic(_ cue: BuckMeCue) {
         guard hapticLevel != .off else { return }
         if hapticLevel == .full && [.expenseConfirm, .incomeConfirm, .milestoneBurst, .budgetWall].contains(cue) {
             notification.notificationOccurred(cue == .budgetWall ? .warning : .success)

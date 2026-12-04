@@ -32,36 +32,37 @@ def render_sounds():
 
     def key(t):
         contact = np.convolve(rng.normal(size=t.size), [0.22, 0.56, 0.22], mode="same")
-        return (bell(t, 1450, 0.0032) + 0.36 * bell(t, 2830, 0.0019)
-                + 0.14 * contact * np.exp(-t / 0.0016))
+        return (bell(t, 1280, 0.0065) + 0.45 * bell(t, 2460, 0.0038)
+                + 0.35 * bell(t, 640, 0.0055)
+                + 0.18 * contact * np.exp(-t / 0.0024))
 
     def charge(t):
-        body = bell(t, 205, 0.65, bend=820, attack=0.069)
-        overtone = bell(t, 410, 0.38, bend=1640, attack=0.095)
-        bubbles = sum(0.23 * bell(t, f, 0.026, start, bend=2100)
-                      for start, f in [(0.075, 460), (0.19, 575), (0.31, 720)])
-        return body + 0.30 * overtone + bubbles
+        body = bell(t, 215, 0.65, bend=820, attack=0.045)
+        overtone = bell(t, 430, 0.42, bend=1640, attack=0.065)
+        bubbles = sum(0.32 * bell(t, f, 0.032, start, bend=2100)
+                      for start, f in [(0.065, 460), (0.18, 590), (0.30, 740)])
+        return body + 0.36 * overtone + bubbles
 
-    # Peak dBFS and decay are voiced individually so the smallest detent stays quiet.
+    # Mastered to clear, punchy UI levels (-5.0 to -1.5 dBFS); in-app SoundLevel scales smoothly.
     cues = [
-        ("keypad_tick", 12, -18.5, key),
-        ("keypad_back", 18, -18, lambda t: bell(t, 420, 0.0065) + 0.28 * bell(t, 1070, 0.004)),
-        ("detent_tick", 8, -20, lambda t: bell(t, 2230, 0.0015) + 0.38 * bell(t, 3420, 0.001, 0.0025)),
-        ("buckme_chime", 145, -16, lambda t: glass(t, 659.255, 0, 0.040)
-         + 0.82 * glass(t, 987.767, 0.042, 0.035) + 0.08 * bell(t, 2637, 0.029, 0.058)),
-        ("cash_in", 185, -15.5, lambda t: 0.52 * glass(t, 1840, 0, 0.019)
-         + sum(0.72 * glass(t, f, s, 0.046) for f, s in [(659.255, 0.014), (830.609, 0.053), (987.767, 0.089)])),
-        ("vault_pour", 450, -18, charge),
-        ("vault_lock", 95, -15, lambda t: bell(t, 246, 0.016, bend=-870)
-         + 0.48 * glass(t, 1380, 0.003, 0.012) + 0.55 * bell(t, 740, 0.016, 0.025)),
-        ("budget_bonk", 130, -17, lambda t: bell(t, 345, 0.024, bend=-1900)
-         + 0.72 * bell(t, 261, 0.021, 0.060, bend=-1310)),
-        ("lock_warn", 80, -17, lambda t: bell(t, 310, 0.015) + 0.45 * glass(t, 920, 0.002, 0.014)
-         + 0.40 * bell(t, 650, 0.009, 0.029)),
-        ("undo_whoosh", 65, -18, lambda t: bell(t, 1240, 0.016, bend=-13800, attack=0.005)
-         + 0.48 * bell(t, 630, 0.014, 0.021, bend=6500)),
-        ("milestone_fanfare", 550, -14.5, lambda t: sum(
-            glass(t, f, s, 0.080) + 0.22 * bell(t, f * 0.502, 0.12, s, attack=0.016)
+        ("keypad_tick", 24, -4.5, key),
+        ("keypad_back", 34, -4.0, lambda t: bell(t, 390, 0.011) + 0.38 * bell(t, 960, 0.007)),
+        ("detent_tick", 20, -5.0, lambda t: bell(t, 1850, 0.0042) + 0.45 * bell(t, 3120, 0.0026, 0.002)),
+        ("buckme_chime", 165, -2.5, lambda t: glass(t, 659.255, 0, 0.048)
+         + 0.88 * glass(t, 987.767, 0.042, 0.044) + 0.14 * bell(t, 2637, 0.034, 0.058)),
+        ("cash_in", 210, -2.0, lambda t: 0.55 * glass(t, 1840, 0, 0.024)
+         + sum(0.78 * glass(t, f, s, 0.055) for f, s in [(659.255, 0.014), (830.609, 0.053), (987.767, 0.089)])),
+        ("vault_pour", 450, -3.5, charge),
+        ("vault_lock", 115, -2.0, lambda t: bell(t, 246, 0.022, bend=-780)
+         + 0.56 * glass(t, 1380, 0.003, 0.018) + 0.62 * bell(t, 740, 0.022, 0.025)),
+        ("budget_bonk", 150, -2.5, lambda t: bell(t, 345, 0.030, bend=-1700)
+         + 0.78 * bell(t, 261, 0.028, 0.060, bend=-1180)),
+        ("lock_warn", 95, -2.5, lambda t: bell(t, 310, 0.020) + 0.52 * glass(t, 920, 0.002, 0.019)
+         + 0.48 * bell(t, 650, 0.014, 0.029)),
+        ("undo_whoosh", 85, -3.5, lambda t: bell(t, 1240, 0.022, bend=-11500, attack=0.005)
+         + 0.55 * bell(t, 630, 0.020, 0.021, bend=5800)),
+        ("milestone_fanfare", 580, -1.5, lambda t: sum(
+            glass(t, f, s, 0.095) + 0.28 * bell(t, f * 0.502, 0.14, s, attack=0.016)
             for f, s in [(493.883, 0), (622.254, 0.087), (739.989, 0.174), (987.767, 0.269)])),
     ]
     for name, ms, peak_db, voice in cues:

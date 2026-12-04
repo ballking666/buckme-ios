@@ -37,12 +37,12 @@ enum BuckMeLedgerService {
     static func riskProfile(monthExpenseCents: Int64, budgetCents: Int64)
         -> (title: String, mood: BuckMeMood, isOverBudget: Bool) {
         let budget = max(0, budgetCents)
-        if monthExpenseCents > budget { return ("全福银行劝退 · 建议冷静", .shocked, true) }
+        if monthExpenseCents > budget { return ("已超本月预算", .shocked, true) }
         // ceil(4 * budget / 5), including budgets that don't divide into five whole cents.
         if budget > 0 && monthExpenseCents >= budget - budget / 5 {
-            return ("余额告急 · 悠着点花", .glum, false)
+            return ("接近预算上限", .glum, false)
         }
-        return ("全福银行观察：居然没透支", .hopeful, false)
+        return ("预算正常", .hopeful, false)
     }
 
     static func macFundBalanceCents(from txs: [BuckMeTransaction], remoteBaseCents: Int64?) -> Int64 {

@@ -168,14 +168,14 @@ private enum SyncFailure: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .address: return "先填好服务器地址，局域网也可以。"
-        case .credentialsChanged: return "连接设置已更改，请用新设置同步。"
-        case .unauthorized: return "服务器没认出这把钥匙，请核对令牌。"
-        case .offline: return "现在没网，这几笔先留在手机里。"
-        case .timeout: return "服务器回话慢了点，稍后再试。"
-        case .connection: return "没连上服务器，请看看地址和网络。"
-        case let .server(status): return "服务器暂时没能处理这笔同步（\(status)）。"
-        case .response: return "服务器回传的账本格式有误，本地记录仍然保留。"
+        case .address: return "请先填写服务器地址。"
+        case .credentialsChanged: return "连接设置已更改，请重新同步。"
+        case .unauthorized: return "访问令牌无效，请核对后重试。"
+        case .offline: return "当前无网络，记录已保存在本机。"
+        case .timeout: return "服务器响应超时，请稍后再试。"
+        case .connection: return "无法连接服务器，请检查地址和网络。"
+        case let .server(status): return "同步失败（HTTP \(status)）。"
+        case .response: return "服务器返回格式有误，本地记录未受影响。"
         }
     }
 }
@@ -197,7 +197,7 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
         }
     }
     @Published var isSyncing = false
-    @Published var lastStatusMessage = "账本已就位"
+    @Published var lastStatusMessage = "就绪"
 
     private static let configKey = "buckme.sync.config"
     private let session: URLSession
@@ -312,7 +312,7 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
             guard version == connectionVersion else { throw SyncFailure.credentialsChanged }
             let reply = try SyncWire.decode(PullReply.self, from: data)
             guard reply.ok, SyncWire.date(reply.serverTime) != nil else { throw SyncFailure.response }
-            return .success("连上了，两端可以对账。")
+            return .success("连接正常。")
         } catch is DecodingError { return .failure(SyncFailure.response) }
         catch { return .failure(error) }
     }
@@ -329,12 +329,12 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
                 syncAgain = false
                 do {
                     let pending = try await syncOnce(context: context)
-                    lastStatusMessage = pending ? "已收到服务器账本，本地还有改动待上传" : "账本已对齐"
+                    lastStatusMessage = pending ? "已拉取远端更新，本地尚有记录待上传" : "同步完成"
                     success = true
                 } catch {
                     if error is DecodingError { lastStatusMessage = SyncFailure.response.localizedDescription }
                     else if let known = error as? LocalizedError, let message = known.errorDescription { lastStatusMessage = message }
-                    else { lastStatusMessage = "这次没能对上账，请稍后再试。" }
+                    else { lastStatusMessage = "同步失败，请稍后再试。" }
                     success = false
                 }
             } while syncAgain

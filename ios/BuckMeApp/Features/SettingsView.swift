@@ -18,15 +18,8 @@ struct SettingsView: View {
     @State private var testing = false
     @State private var connectionMessage: String?
     @State private var connectionOK: Bool?
-    @State private var taglineIndex: Int?
     @State private var selectedCue: BuckMeCue?
     @State private var auditionCount = 0
-
-    private let taglines = [
-        "钱没长腿。上次也是你点的付款。",
-        "全福银行看了你的账本，默默收起了贷款传单。",
-        "今天最划算的一笔，是没花出去的那笔。"
-    ]
 
     var body: some View {
         ScrollView {
@@ -48,12 +41,8 @@ struct SettingsView: View {
                         Label("导出完整账本（JSON）", systemImage: "square.and.arrow.up")
                     }
                 }
-                controlCard("全福银行免责声明", symbol: "building.columns.fill") {
-                    Button("关于 buckme（全福银行推荐替代品）") {
-                        taglineIndex = ((taglineIndex ?? -1) + 1) % taglines.count
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    Text(taglineIndex.map { taglines[$0] } ?? "本行负责记账。月底是谁点的外卖，本行概不负责。")
+                controlCard("关于 buckme", symbol: "info.circle.fill") {
+                    Text("本地优先，零广告，不收全福银行式手续费。")
                         .font(.footnote).foregroundStyle(BuckMeTheme.muted)
                 }
             }
@@ -87,7 +76,7 @@ struct SettingsView: View {
                             .font(.caption2.weight(.semibold)).foregroundStyle(.white.opacity(0.85))
                         Text(selectedCue?.titleZh ?? "声触引擎已就位")
                             .font(.system(.title3, design: .rounded, weight: .heavy))
-                        Text(selectedCue?.subtitleZh ?? "48kHz 同频").font(.caption)
+                        Text(selectedCue?.subtitleZh ?? "48kHz 音效 · 线性马达同步").font(.caption)
                     }
                     Spacer(minLength: 0)
                 }
@@ -130,6 +119,11 @@ struct SettingsView: View {
                 ForEach(SoundLevel.allCases) { Text($0.titleZh).tag($0) }
             }
             .pickerStyle(.segmented)
+            Divider()
+            Toggle("跟随机身静音", isOn: $haptics.respectSilentMode)
+                .font(.subheadline.weight(.medium))
+            Text("关闭时，即使手机开了静音模式也能听到记账音效，不会打断正在播放的音乐。")
+                .font(.caption).foregroundStyle(BuckMeTheme.muted)
         }
     }
 

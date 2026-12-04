@@ -106,17 +106,17 @@ final class BuckMeCoreTests: XCTestCase {
     func testBudgetWarningStartsAtEightyPercentAndCrossesOnTheNextCent() {
         let budget: Int64 = 300_000
         let safe = BuckMeLedgerService.riskProfile(monthExpenseCents: 239_999, budgetCents: budget)
-        XCTAssertEqual(safe.title, "全福银行观察：居然没透支")
+        XCTAssertEqual(safe.title, "预算正常")
         XCTAssertEqual(safe.mood, .hopeful)
         XCTAssertFalse(safe.isOverBudget)
         for spent in [Int64(240_000), budget] {
             let near = BuckMeLedgerService.riskProfile(monthExpenseCents: spent, budgetCents: budget)
-            XCTAssertEqual(near.title, "余额告急 · 悠着点花")
+            XCTAssertEqual(near.title, "接近预算上限")
             XCTAssertEqual(near.mood, .glum)
             XCTAssertFalse(near.isOverBudget)
         }
         let over = BuckMeLedgerService.riskProfile(monthExpenseCents: budget + 1, budgetCents: budget)
-        XCTAssertEqual(over.title, "全福银行劝退 · 建议冷静")
+        XCTAssertEqual(over.title, "已超本月预算")
         XCTAssertEqual(over.mood, .shocked)
         XCTAssertTrue(over.isOverBudget)
     }

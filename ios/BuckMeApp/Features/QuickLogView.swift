@@ -376,7 +376,7 @@ struct QuickLogView: View {
         HapticChoreographer.shared.play(crossedBudget ? .budgetWall : (type == .income ? .incomeConfirm : .expenseConfirm))
         let signed = CurrencyFormat.groupedYuan(type == .income ? amount : -amount, signed: true)
         withAnimation(.easeOut(duration: 0.18)) {
-            notice = Notice(text: crossedBudget ? "全福银行经理正在摇头 · 已超本月预算" : "已记 \(signed) · \(category.name)")
+            notice = Notice(text: crossedBudget ? "已记 \(signed) · 已超本月预算" : "已记 \(signed) · \(category.name)")
             engine.clear()
             note = ""
             customDate = nil

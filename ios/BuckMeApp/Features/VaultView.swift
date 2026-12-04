@@ -183,7 +183,7 @@ struct VaultView: View {
             try LedgerBook.record(.vaultIn, cents: amount, categoryID: "vault_transfer", note: "", in: context)
             let crossed = milestones.last { previous < $0.cents && next >= $0.cents }
             HapticChoreographer.shared.play(crossed == nil ? .vaultLockSnap : .milestoneBurst)
-            status = crossed.map { "已锁进 \(CurrencyFormat.groupedYuan(amount)) · 拿下 \($0.label) 里程碑" }
+            status = crossed.map { "已锁进 \(CurrencyFormat.groupedYuan(amount)) · 达成 \($0.label)" }
                 ?? "已锁进 \(CurrencyFormat.groupedYuan(amount))"
         } catch { status = "这笔没锁进去，再试一次" }
     }
@@ -202,7 +202,7 @@ struct VaultView: View {
                 Section {
                     HStack {
                         BuckMeMascotView(mood: .crying, coinCount: 0, size: 64)
-                        Text("确定要动 Mac 基金吗？锁仓不容易，真急用再拆")
+                        Text("确认从 Mac 储蓄金库取出到活期账户？")
                             .font(.subheadline.weight(.semibold))
                     }
                     TextField("取出金额（元）", text: $withdrawal).keyboardType(.decimalPad)

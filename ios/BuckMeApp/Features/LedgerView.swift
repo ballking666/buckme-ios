@@ -120,7 +120,7 @@ struct LedgerView: View {
         let income = LedgerBook.total(.income, in: rows)
         let budget = sync.config.monthlyBudgetCents
         let risk = BuckMeLedgerService.riskProfile(monthExpenseCents: expense, budgetCents: budget)
-        let rating = risk.isOverBudget ? "拉响警报" : (risk.mood == .glum ? "留意" : "稳健")
+        let statusText = risk.isOverBudget ? "已超预算" : (risk.mood == .glum ? "接近上限" : "预算内")
         return BuckMeHeroCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 4) {
@@ -129,7 +129,7 @@ struct LedgerView: View {
                         .font(.subheadline.bold().monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
                     monthButton(1)
                     Spacer(minLength: 2)
-                    Text("全福银行评级 · \(rating)").font(.caption2.bold()).lineLimit(1)
+                    Text(statusText).font(.caption2.bold()).lineLimit(1)
                         .buckMeHeroCapsule()
                 }
                 HStack(spacing: 6) {

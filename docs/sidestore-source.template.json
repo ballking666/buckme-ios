@@ -7,7 +7,7 @@
       "name": "buckme",
       "bundleIdentifier": "com.ballking666.buckme",
       "developerName": "buckme",
-      "localizedDescription": "全福银行推荐替代品。满血 Core Haptics 声触同步、亮暗双模金属紫主卡、重力波浪 Mac 金库与双端同步，0 广告随手记账。",
+      "localizedDescription": "零广告原生私人记账本。支持 Core Haptics 触感音效、亮暗双模、Mac 储蓄金库、操作按钮快捷记账与双端同步。",
       "iconURL": "https://example.org/AppIcon.png",
       "tintColor": "6228BA",
       "appPermissions": {
