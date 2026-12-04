@@ -19,6 +19,79 @@ struct BuckMeStoreStats {
     }
 }
 
+/// On-device personal merchant -> category memory shared via App Group so both the main app
+/// and Action Button / Apple Pay AppIntents learn instantly when the user corrects a category.
+enum MerchantCategoryMemory {
+    private static let suite = "group.com.ballking666.buckme"
+    private static let storageKey = "buckme.merchant.category.memory.v1"
+    private static let maxEntries = 300
+    private static let ignoredKeys: Set<String> = [
+        "微信支付", "支付宝", "apple pay", "付款", "消费", "支出", "转账", "免密支付", "先享后付", "先购后付"
+    ]
+
+    private static var defaults: UserDefaults {
+        guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suite) != nil,
+              let shared = UserDefaults(suiteName: suite) else { return .standard }
+        return shared
+    }
+
+    static func normalizedKey(from raw: String) -> String {
+        var text = raw.precomposedStringWithCompatibilityMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let noise = [
+            "（先享后付）", "(先享后付)", "（先购后付）", "(先购后付)",
+            "微信支付分", "微信支付", "支付宝", "免密支付", "免密扣款", "自动扣费"
+        ]
+        for token in noise {
+            text = text.replacingOccurrences(of: token, with: " ")
+        }
+        let cleaned = text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "·-_|：:()（）"))
+        guard cleaned.count >= 2, cleaned.count <= 40, !ignoredKeys.contains(cleaned) else { return "" }
+        return cleaned
+    }
+
+    static func allMappings() -> [String: String] {
+        defaults.dictionary(forKey: storageKey) as? [String: String] ?? [:]
+    }
+
+    static var count: Int { allMappings().count }
+
+    static func learn(merchantOrNote: String, categoryId: String) {
+        let key = normalizedKey(from: merchantOrNote)
+        guard !key.isEmpty, !categoryId.isEmpty, categoryId != "vault_transfer" else { return }
+        var map = allMappings()
+        map[key] = categoryId
+        if map.count > maxEntries {
+            let trimmed = map.keys.sorted().suffix(maxEntries)
+            var next: [String: String] = [:]
+            for k in trimmed { next[k] = map[k] }
+            map = next
+        }
+        defaults.set(map, forKey: storageKey)
+    }
+
+    static func lookup(merchant: String, rawText: String) -> String? {
+        let map = allMappings()
+        guard !map.isEmpty else { return nil }
+        let mKey = normalizedKey(from: merchant)
+        if !mKey.isEmpty, let exact = map[mKey] { return exact }
+        let haystack = (merchant + "\n" + rawText).precomposedStringWithCompatibilityMapping.lowercased()
+        let sortedKeys = map.keys.sorted { $0.count > $1.count }
+        for key in sortedKeys where haystack.contains(key) {
+            return map[key]
+        }
+        return nil
+    }
+
+    static func clear() {
+        defaults.removeObject(forKey: storageKey)
+    }
+}
+
 enum BuckMeLedgerService {
     static func seedDefaultCategoriesIfNeeded(in context: ModelContext) {
         guard let categories = try? context.fetch(FetchDescriptor<BuckMeCategory>()) else { return }
@@ -37,12 +110,12 @@ enum BuckMeLedgerService {
     static func riskProfile(monthExpenseCents: Int64, budgetCents: Int64)
         -> (title: String, mood: BuckMeMood, isOverBudget: Bool) {
         let budget = max(0, budgetCents)
-        if monthExpenseCents > budget { return ("已超本月预算", .shocked, true) }
+        if monthExpenseCents > budget { return ("本月已爆仓", .shocked, true) }
         // ceil(4 * budget / 5), including budgets that don't divide into five whole cents.
         if budget > 0 && monthExpenseCents >= budget - budget / 5 {
-            return ("接近预算上限", .glum, false)
+            return ("快见底了", .glum, false)
         }
-        return ("预算正常", .hopeful, false)
+        return ("手头还宽裕", .hopeful, false)
     }
 
     static func macFundBalanceCents(from txs: [BuckMeTransaction], remoteBaseCents: Int64?) -> Int64 {
@@ -50,33 +123,133 @@ enum BuckMeLedgerService {
         return txs.filter(\.needsSync).reduce(base) { $0 + ($1.vaultContributionCents - $1.syncedVaultContributionCents) }
     }
 
-    static func milestones() -> [(label: String, cents: Int64)] {
-        [100_000, 500_000, 1_500_000, 2_500_000].map { (CurrencyFormat.compactMilestone($0), $0) }
+    static func milestones(goalCents: Int64 = 2_500_000) -> [(label: String, cents: Int64)] {
+        let target = max(10_000, goalCents)
+        if target == 2_500_000 {
+            return [100_000, 500_000, 1_500_000, 2_500_000].map { (CurrencyFormat.compactMilestone($0), $0) }
+        }
+        let stepUnit: Int64
+        switch target {
+        case ..<100_000: stepUnit = 10_000      // ¥100 increments
+        case ..<500_000: stepUnit = 50_000      // ¥500 increments
+        case ..<2_000_000: stepUnit = 100_000   // ¥1K increments
+        case ..<10_000_000: stepUnit = 500_000  // ¥5K increments
+        default: stepUnit = 1_000_000           // ¥10K increments
+        }
+        func nice(_ ratio: Double) -> Int64 {
+            let raw = Int64((Double(target) * ratio).rounded())
+            let snapped = max(stepUnit, ((raw + stepUnit / 2) / stepUnit) * stepUnit)
+            return min(snapped, target)
+        }
+        var rawSteps = [nice(0.10), nice(0.30), nice(0.60), target]
+        for i in 1..<rawSteps.count {
+            if rawSteps[i] <= rawSteps[i - 1] {
+                rawSteps[i] = min(target, rawSteps[i - 1] + max(10_000, stepUnit))
+            }
+        }
+        rawSteps[rawSteps.count - 1] = target
+        var seen = Set<Int64>()
+        let unique = rawSteps.filter { seen.insert($0).inserted }
+        return unique.map { (compactLabel($0), $0) }
     }
 
+    private static func compactLabel(_ cents: Int64) -> String {
+        if cents >= 1_000_000 && cents.isMultiple(of: 1_000_000) {
+            return "¥\(cents / 1_000_000)万"
+        }
+        if cents >= 100_000 && cents.isMultiple(of: 100_000) {
+            return "¥\(cents / 100_000)K"
+        }
+        if cents >= 100_000 && cents.isMultiple(of: 50_000) {
+            let k = Double(cents) / 100_000.0
+            return String(format: "¥%.1fK", k)
+        }
+        return CurrencyFormat.shortYuan(cents)
+    }
+
+    // Prioritized 150+ real Chinese consumer brands, vending/unmanned retail, subscriptions & daily patterns.
     private static let categoryWords: [(String, [String])] = [
-        ("coffee", ["瑞幸", "星巴克", "喜茶", "霸王茶姬", "奈雪", "库迪", "蜜雪", "咖啡", "奶茶", "拿铁", "coffee", "luckin", "starbucks"]),
-        ("food", ["美团", "饿了么", "麦当劳", "肯德基", "餐", "饭", "小吃", "汉堡", "食堂", "面馆", "kfc"]),
-        ("transport", ["滴滴", "地铁", "公交", "高德", "打车", "铁路", "12306", "加油", "停车", "出租车"]),
-        ("shopping", ["淘宝", "京东", "拼多多", "山姆", "超市", "盒马", "商场", "便利店", "便利蜂"]),
-        ("medical", ["医院", "药房", "药店", "药局", "诊所", "医疗"]),
-        ("study", ["书店", "书城", "文具", "学习", "办公", "打印", "书局"]),
-        ("fun", ["电影", "影院", "游戏", "电玩", "剧场", "演出", "ktv"]),
-        ("daily", ["水费", "电费", "燃气", "话费", "物业", "日用", "洗衣", "理发"])
+        ("snacks", [
+            "自动售货", "售货柜", "售货机", "智能货柜", "无人货柜", "无人零售", "自选货柜", "自选柜",
+            "先购后付", "先享后付", "先用后付", "微信支付分", "芝麻信用免密",
+            "友宝", "丰e足食", "哈哈零兽", "小卖柜", "魔盒", "元气森林", "美智", "海尔货柜", "映美",
+            "全家", "familymart", "罗森", "lawson", "7-11", "711", "7-eleven", "便利蜂", "美宜佳",
+            "天福", "喜士多", "今日便利", "可的", "好德", "快客", "十足", "见福", "便利店", "小卖部",
+            "零食很忙", "赵一鸣", "好想来", "良品铺子", "三只松鼠", "百果园", "鲜丰水果", "零食", "饮料", "汽水", "矿泉水", "雪糕", "冰淇淋"
+        ]),
+        ("coffee", [
+            "瑞幸", "星巴克", "喜茶", "霸王茶姬", "奈雪", "库迪", "蜜雪冰城", "蜜雪", "古茗", "茶百道",
+            "沪上阿姨", "一点点", "coco", "都可", "manner", "m stand", "seesaw", "挪瓦", "茶颜悦色",
+            "益禾堂", "书亦烧仙草", "书亦", "甜啦啦", "茉酸奶", "林里", "丘大叔", "咖啡", "奶茶", "果茶",
+            "柠檬茶", "拿铁", "美式", "coffee", "luckin", "starbucks", "tea"
+        ]),
+        ("food", [
+            "美团外卖", "美团", "饿了么", "京东秒送", "大众点评", "麦当劳", "肯德基", "汉堡王", "塔斯汀",
+            "华莱士", "必胜客", "达美乐", "萨莉亚", "海底捞", "巴奴", "杨国福", "张亮", "米村拌饭",
+            "老乡鸡", "真功夫", "乡村基", "大米先生", "吉野家", "食其家", "和府捞面", "遇见小面",
+            "沙县", "兰州拉面", "猪脚饭", "黄焖鸡", "麻辣烫", "烧烤", "烤肉", "火锅", "串串", "冒菜",
+            "面馆", "粉店", "米线", "饺子", "包子", "早餐", "快餐", "餐厅", "饭店", "食堂", "餐饮",
+            "烘焙", "面包", "蛋糕", "好利来", "鲍师傅", "泸溪河", "桃李", "饭", "餐", "汉堡", "kfc", "mcdonald"
+        ]),
+        ("transport", [
+            "滴滴", "高德打车", "花小猪", "t3出行", "曹操出行", "享道", "嘀嗒", "如祺", "阳光出行",
+            "哈啰", "美团单车", "青桔", "共享单车", "地铁", "公交", "乘车码", "交通卡", "一卡通",
+            "羊城通", "深圳通", "上海交通", "12306", "铁路", "高铁", "火车", "携程", "去哪儿", "飞猪",
+            "航旅", "机票", "航空", "打车", "出租车", "网约车", "加油", "中石化", "中石油", "壳牌",
+            "充电桩", "特来电", "星星充电", "停车", "etc", "高速", "过路费"
+        ]),
+        ("digital", [
+            "apple.com", "app store", "apple store", "icloud", "apple music", "apple one",
+            "chatgpt", "openai", "claude", "anthropic", "cursor", "github", "cloudflare", "notion",
+            "wps", "百度网盘", "夸克网盘", "阿里云盘", "剪映", "88vip", "京东plus", "美团会员",
+            "b站大会员", "哔哩哔哩", "爱奇艺", "腾讯视频", "优酷", "芒果tv", "网易云音乐", "qq音乐",
+            "spotify", "youtube", "netflix", "会员", "续费", "订阅", "云服务", "话费", "流量", "宽带",
+            "中国移动", "中国联通", "中国电信", "小米之家", "华为商城", "数码"
+        ]),
+        ("fun", [
+            "steam", "playstation", "psn", "xbox", "nintendo", "switch", "epic games", "米哈游",
+            "原神", "崩坏", "腾讯游戏", "网易游戏", "点券", "充值", "猫眼", "淘票票", "万达影城",
+            "cgv", "电影", "影院", "演出", "大麦", "演唱会", "livehouse", "剧本杀", "密室", "ktv",
+            "网吧", "网咖", "台球", "电玩", "游乐场", "迪士尼", "环球影城", "桌游", "酒吧", "清吧", "游戏", "娱乐"
+        ]),
+        ("social", [
+            "红包", "群收款", "aa收款", "礼物", "鲜花", "花店", "蛋糕预订", "请客", "聚餐", "份子钱", "转账", "送礼"
+        ]),
+        ("shopping", [
+            "淘宝", "天猫", "京东", "拼多多", "抖音商城", "小红书", "得物", "唯品会", "闲鱼", "亚马逊",
+            "山姆", "盒马", "永辉", "大润发", "沃尔玛", "开市客", "costco", "奥乐齐", "胖东来",
+            "屈臣氏", "名创优品", "无印良品", "muji", "优衣库", "uniqlo", "zara", "迪卡侬", "宜家", "ikea",
+            "耐克", "阿迪", "丝芙兰", "超市", "百货", "商场", "购物"
+        ]),
+        ("medical", [
+            "医院", "药房", "药店", "大药房", "老百姓大药房", "益丰", "海王星辰", "一心堂", "大参林",
+            "诊所", "门诊", "口腔", "牙科", "眼科", "体检", "美年", "爱康", "医保", "挂号", "叮当快药",
+            "美团买药", "阿里健康", "京东健康", "健身", "keep", "乐刻", "游泳", "医疗"
+        ]),
+        ("study", [
+            "书店", "书城", "书局", "当当", "微信读书", "得到", "多邻国", "文具", "晨光", "得力",
+            "打印", "复印", "图文", "课程", "学费", "教辅", "考试", "报名费", "学习", "办公", "教材"
+        ]),
+        ("daily", [
+            "水费", "电费", "燃气", "煤气", "物业", "房租", "丰巢", "菜鸟", "顺丰", "中通", "圆通",
+            "韵达", "申通", "京东快递", "闪送", "跑腿", "理发", "美发", "造型", "洗衣", "干洗",
+            "保洁", "家政", "维修", "开锁", "日用"
+        ])
     ]
 
     static func parseQuickLogText(_ raw: String) -> (amountCents: Int64?, categoryId: String, merchant: String) {
         let text = raw.precomposedStringWithCompatibilityMapping.replacingOccurrences(of: "−", with: "-")
         let number = #"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{1,2})?)(?![0-9.,/:-])"#
-        let paid = #"(?i:实付(?:款|合计|金额)?|实际(?:支付|付款)(?:金额)?|amount paid)"#
-        let priceLabel = #"(?i:支付金额|付款金额|扣款金额|交易金额|合计|总计|total)"#
-        let currency = #"(?i:CN¥|¥|CNY|RMB|人民币)"#
+        let paid = #"(?i:实付(?:款|合计|金额)?|实际(?:支付|付款|扣款|扣费)(?:金额)?|扣费金额|扣款金额|消费金额|amount paid)"#
+        let priceLabel = #"(?i:支付金额|付款金额|交易金额|订单金额|应付金额|账单金额|合计|总计|total)"#
+        let currency = #"(?i:CN¥|¥|￥|CNY|RMB|人民币)"#
         let prefix = #"\s*[:：]?\s*[-+]?\s*(?:"# + currency + #"\s*)?[-+]?\s*"#
-        let nonPayment = #"(?i:余额|优惠(?:金额)?|立减|折扣|原价|手续费|红包抵扣|卡号末四位|卡号尾号|订单号|订单编号|交易单号|流水号)\s*[:：]?\s*[-+]?\s*(?:"# + currency + #"\s*)?[-+]?\s*[0-9][0-9.,-]*\s*元?"#
+        let nonPayment = #"(?i:余额|优惠(?:金额)?|立减|折扣|原价|手续费|红包抵扣|积分抵扣|卡号末四位|卡号尾号|订单号|订单编号|交易单号|流水号|商户单号)\s*[:：]?\s*[-+]?\s*(?:"# + currency + #"\s*)?[-+]?\s*[0-9][0-9.,-]*\s*元?"#
         let paymentText = text.replacingOccurrences(of: nonPayment, with: "\n", options: .regularExpression)
         let patterns = [
-            paid + prefix + number, priceLabel + prefix + number,
-            #"(?i:支付成功|付款成功)"# + prefix + number,
+            paid + prefix + number,
+            priceLabel + prefix + number,
+            #"(?i:支付成功|付款成功|扣费成功|扣款成功|已扣费|已扣款)"# + prefix + number,
             currency + #"\s*[-+]?\s*"# + number,
             #"(?<![0-9.,])"# + number + #"\s*元"#,
             #"(?<![0-9./:-])-\s*"# + number + #"(?![-/:])"#,
@@ -103,15 +276,15 @@ enum BuckMeLedgerService {
             return nil
         }
 
-        let merchantLabel = #"(?i:收款商户|商户(?:全称|名称|简称)?|商家(?:名称)?|收款[方人]|交易对方|对方名称|merchant)"#
+        let merchantLabel = #"(?i:收款商户|扣费商户|消费商户|商户(?:全称|名称|简称)?|商家(?:名称)?|服务商|门店(?:名称)?|收款[方人]|交易对方|对方名称|商品(?:名称|说明)?|merchant)"#
         let explicit = captures(merchantLabel + #"\s*[:：]?\s*([^\r\n]+)"#, in: text).first
         func candidates(in input: String) -> [String] {
             let separators = [
-                #"(?i:微信支付|微信收款|支付宝(?:支付)?|apple\s*pay|wechat\s*pay|alipay|财付通|支付成功|付款成功|交易成功|交易详情|账单详情|交易完成)"#,
-                #"(?:支付方式|付款方式|付款账户|交易时间|支付时间|商户单号|订单号|交易单号|订单编号|流水号|银行卡|付款卡号|卡号末四位|当前状态|余额|优惠)[^\r\n]*"#,
-                paid, priceLabel, merchantLabel, #"商品(?:说明)?|交易说明"#,
+                #"(?i:微信支付分|微信支付|微信收款|支付宝(?:支付)?|apple\s*pay|wechat\s*pay|alipay|财付通|支付成功|付款成功|扣费成功|扣款成功|交易成功|交易详情|账单详情|扣费凭证|交易完成|已完成)"#,
+                #"(?:支付方式|付款方式|扣费方式|付款账户|交易时间|支付时间|扣费时间|下单时间|商户单号|订单号|交易单号|订单编号|流水号|银行卡|付款卡号|卡号末四位|当前状态|余额|优惠)[^\r\n]*"#,
+                paid, priceLabel, merchantLabel, #"交易说明"#,
                 #"(?<![0-9])(?:[0-9]{4}[-/.年][0-9]{1,2}[-/.月][0-9]{1,2}日?|[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)(?![0-9])"#,
-                #"(?i:[-+]?\s*(?:CN¥|¥|CNY|RMB|人民币)\s*[-+]?\s*[0-9][0-9.,]*|[-+]\s*[0-9][0-9.,]*|[0-9][0-9.,]*\s*元|[0-9]+\.[0-9]{1,2})"#
+                #"(?i:[-+]?\s*(?:CN¥|¥|￥|CNY|RMB|人民币)\s*[-+]?\s*[0-9][0-9.,]*|[-+]\s*[0-9][0-9.,]*|[0-9][0-9.,]*\s*元|[0-9]+\.[0-9]{1,2})"#
             ]
             let split = input.replacingOccurrences(of: separators.joined(separator: "|"), with: "\n",
                                                   options: .regularExpression)
@@ -119,14 +292,22 @@ enum BuckMeLedgerService {
             return split.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: edges) }
                 .filter { !$0.isEmpty && $0.rangeOfCharacter(from: .letters) != nil }
         }
-        func category(for candidate: String) -> String? {
+        func categoryByRules(for candidate: String) -> String? {
             let lower = candidate.lowercased()
             return categoryWords.first { $0.1.contains(where: lower.contains) }?.0
         }
         let choices = candidates(in: text)
         let merchant = explicit.flatMap { candidates(in: $0).first }
-            ?? choices.first(where: { category(for: $0) != nil }) ?? choices.first ?? ""
-        return (amount(), category(for: merchant) ?? category(for: text) ?? "other_expense", merchant)
+            ?? choices.first(where: { MerchantCategoryMemory.lookup(merchant: $0, rawText: "") != nil })
+            ?? choices.first(where: { categoryByRules(for: $0) != nil })
+            ?? choices.first ?? ""
+        // Layer 1: Personal learned merchant memory wins first.
+        // Layer 2: 150+ prioritized Chinese retail/vending/subscription/brand ontology.
+        let resolvedCategory = MerchantCategoryMemory.lookup(merchant: merchant, rawText: text)
+            ?? categoryByRules(for: merchant)
+            ?? categoryByRules(for: text)
+            ?? "other_expense"
+        return (amount(), resolvedCategory, merchant)
     }
 
     static func exportCSV(transactions: [BuckMeTransaction], categories: [BuckMeCategory]) -> String {
@@ -150,10 +331,12 @@ enum BuckMeLedgerService {
     }
 
     static func writeWidgetSnapshot(todayExpenseCents: Int64, monthExpenseCents: Int64, budgetCents: Int64,
-                                    macFundCents: Int64, mood: BuckMeMood) {
+                                    macFundCents: Int64, vaultGoalCents: Int64 = 2_500_000,
+                                    vaultGoalName: String = "储备金库", mood: BuckMeMood) {
         BuckMeWidgetSnapshot(todayExpenseCents: todayExpenseCents, monthExpenseCents: monthExpenseCents,
-                             budgetCents: budgetCents, macFundCents: macFundCents, moodRaw: mood.rawValue,
-                             updatedAt: .now).saveShared()
+                             budgetCents: budgetCents, macFundCents: macFundCents,
+                             vaultGoalCents: vaultGoalCents, vaultGoalName: vaultGoalName,
+                             moodRaw: mood.rawValue, updatedAt: .now).saveShared()
         WidgetCenter.shared.reloadAllTimelines()
     }
 }

@@ -14,6 +14,7 @@ struct LedgerView: View {
     @State private var showsTrend = false
     @State private var filterID: String?
     @State private var editing: BuckMeTransaction?
+    @State private var showsReport = false
     @State private var deletions: [UndoDeletion] = []
     @State private var failedToSave = false
 
@@ -87,6 +88,18 @@ struct LedgerView: View {
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("月度对账单")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        HapticChoreographer.shared.play(.categoryDetent)
+                        showsReport = true
+                    } label: {
+                        Label("战报", systemImage: "photo.on.rectangle.angled")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .accessibilityLabel("生成月度战报图")
+                }
+            }
             .onChange(of: slices.map(\.id)) { _, ids in
                 if let filterID, !ids.contains(filterID) { self.filterID = nil }
             }
@@ -111,6 +124,12 @@ struct LedgerView: View {
             .sheet(item: $editing) { row in
                 LedgerEditView(row: row, categories: categories)
             }
+            .sheet(isPresented: $showsReport) {
+                MonthlyReportSheet(data: MonthlyReportData.build(
+                    month: month, monthRows: rows, allTransactions: transactions,
+                    categories: categories, config: sync.config
+                ))
+            }
             .alert("这笔改动没存上", isPresented: $failedToSave) { Button("知道了") {} }
         }
     }
@@ -120,7 +139,7 @@ struct LedgerView: View {
         let income = LedgerBook.total(.income, in: rows)
         let budget = sync.config.monthlyBudgetCents
         let risk = BuckMeLedgerService.riskProfile(monthExpenseCents: expense, budgetCents: budget)
-        let statusText = risk.isOverBudget ? "已超预算" : (risk.mood == .glum ? "接近上限" : "预算内")
+        let statusText = risk.isOverBudget ? "彻底爆仓" : (risk.mood == .glum ? "濒临红线" : "财务稳健")
         return BuckMeHeroCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 4) {
@@ -242,7 +261,7 @@ struct LedgerView: View {
                 Text(categoryName(for: row, category: category)).font(.subheadline.weight(.semibold))
                 if !row.note.isEmpty { Text(row.note).font(.caption).foregroundStyle(BuckMeTheme.muted).lineLimit(1) }
                 HStack(spacing: 3) {
-                    if row.amountCents >= 100_000 { LedgerBadge("大额直付") }
+                    if row.amountCents >= 100_000 { LedgerBadge("大出血") }
                     if row.typeRaw == BuckMeTxType.vaultIn.rawValue { LedgerBadge("已锁金库") }
                     switch row.sourceRaw {
                     case "shortcut_ocr": LedgerBadge("快捷指令")
@@ -454,15 +473,21 @@ private struct LedgerEditView: View {
         let choices = categories.filter { $0.kindRaw == kind && (!$0.isArchived || $0.id == row.categoryId) }
         NavigationStack {
             Form {
-                LabeledContent("金额（元）") {
-                    TextField("金额", text: $amount).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                Section {
+                    LabeledContent("金额（元）") {
+                        TextField("金额", text: $amount).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                    }
+                    Picker("分类", selection: $categoryID) {
+                        if !choices.contains(where: { $0.id == categoryID }) { Text("原分类").tag(categoryID) }
+                        ForEach(choices, id: \.id) { Text($0.name).tag($0.id) }
+                    }
+                    TextField("备注（选填）", text: $note, axis: .vertical)
+                    if let errorMessage { Text(errorMessage).foregroundStyle(BuckMeTheme.danger) }
+                } footer: {
+                    if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && kind == "expense" {
+                        Text("修改分类后，同商户下次截屏记账会自动归入这个分类。")
+                    }
                 }
-                Picker("分类", selection: $categoryID) {
-                    if !choices.contains(where: { $0.id == categoryID }) { Text("原分类").tag(categoryID) }
-                    ForEach(choices, id: \.id) { Text($0.name).tag($0.id) }
-                }
-                TextField("备注（选填）", text: $note, axis: .vertical)
-                if let errorMessage { Text(errorMessage).foregroundStyle(BuckMeTheme.danger) }
             }
             .navigationTitle("编辑账单").navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -478,12 +503,20 @@ private struct LedgerEditView: View {
     private func save() {
         guard let cents = LedgerAmount.cents(amount) else { return }
         guard row.deletedAt == nil else { errorMessage = "这笔账已经删除"; return }
+        let oldCategoryID = row.categoryId
+        let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         row.amountCents = cents
         row.categoryId = categoryID
-        row.note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        row.note = trimmedNote
         row.updatedAt = .now
         row.needsSync = true
-        do { try LedgerBook.save(context); dismiss() }
+        do {
+            try LedgerBook.save(context)
+            if row.typeRaw == BuckMeTxType.expense.rawValue && categoryID != oldCategoryID && !trimmedNote.isEmpty {
+                MerchantCategoryMemory.learn(merchantOrNote: trimmedNote, categoryId: categoryID)
+            }
+            dismiss()
+        }
         catch { errorMessage = "改动没存上，再试一次" }
     }
 }

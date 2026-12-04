@@ -106,17 +106,17 @@ final class BuckMeCoreTests: XCTestCase {
     func testBudgetWarningStartsAtEightyPercentAndCrossesOnTheNextCent() {
         let budget: Int64 = 300_000
         let safe = BuckMeLedgerService.riskProfile(monthExpenseCents: 239_999, budgetCents: budget)
-        XCTAssertEqual(safe.title, "预算正常")
+        XCTAssertEqual(safe.title, "手头还宽裕")
         XCTAssertEqual(safe.mood, .hopeful)
         XCTAssertFalse(safe.isOverBudget)
         for spent in [Int64(240_000), budget] {
             let near = BuckMeLedgerService.riskProfile(monthExpenseCents: spent, budgetCents: budget)
-            XCTAssertEqual(near.title, "接近预算上限")
+            XCTAssertEqual(near.title, "快见底了")
             XCTAssertEqual(near.mood, .glum)
             XCTAssertFalse(near.isOverBudget)
         }
         let over = BuckMeLedgerService.riskProfile(monthExpenseCents: budget + 1, budgetCents: budget)
-        XCTAssertEqual(over.title, "已超本月预算")
+        XCTAssertEqual(over.title, "本月已爆仓")
         XCTAssertEqual(over.mood, .shocked)
         XCTAssertTrue(over.isOverBudget)
     }
@@ -255,6 +255,44 @@ final class BuckMeCoreTests: XCTestCase {
         XCTAssertEqual(expected.count, BuckMeCue.allCases.count)
         for cue in BuckMeCue.allCases { XCTAssertEqual(cue.mascotMood, expected[cue]) }
         XCTAssertEqual(Set(BuckMeCue.allCases.map(\.mascotMood)), Set(BuckMeMood.allCases))
+    }
+
+    func testVendingMachinePayLaterAndNewCategoriesClassifyProperly() {
+        MerchantCategoryMemory.clear()
+        let vending = "微信支付分\n自选式自动售货柜（先购后付）\n扣费金额：¥6.50\n商品名称：东方树叶"
+        let r1 = BuckMeLedgerService.parseQuickLogText(vending)
+        XCTAssertEqual(r1.amountCents, 650)
+        XCTAssertEqual(r1.categoryId, "snacks")
+
+        let sub = "Apple.com/bill\n实付金额：¥21.00\n商品说明：iCloud+ 200GB 订阅"
+        let r2 = BuckMeLedgerService.parseQuickLogText(sub)
+        XCTAssertEqual(r2.amountCents, 2_100)
+        XCTAssertEqual(r2.categoryId, "digital")
+
+        let gift = "微信支付\n收款方：花店鲜花\n实付金额：¥128.00"
+        let r3 = BuckMeLedgerService.parseQuickLogText(gift)
+        XCTAssertEqual(r3.amountCents, 12_800)
+        XCTAssertEqual(r3.categoryId, "social")
+    }
+
+    func testMerchantCategoryMemoryOverridesDefaultClassifier() {
+        MerchantCategoryMemory.clear()
+        defer { MerchantCategoryMemory.clear() }
+        MerchantCategoryMemory.learn(merchantOrNote: "写字楼丰e足食货柜", categoryId: "food")
+        let receipt = "微信支付\n扣费商户：写字楼丰e足食货柜\n扣费金额：¥12.00"
+        let parsed = BuckMeLedgerService.parseQuickLogText(receipt)
+        XCTAssertEqual(parsed.amountCents, 1_200)
+        XCTAssertEqual(parsed.categoryId, "food")
+    }
+
+    func testCustomVaultGoalGeneratesOrderedMilestonesEndingAtTarget() {
+        let def = BuckMeLedgerService.milestones(goalCents: 2_500_000)
+        XCTAssertEqual(def.map(\.cents), [100_000, 500_000, 1_500_000, 2_500_000])
+
+        let custom = BuckMeLedgerService.milestones(goalCents: 1_000_000)
+        XCTAssertEqual(custom.last?.cents, 1_000_000)
+        XCTAssertTrue(custom.count >= 2 && custom.count <= 4)
+        for i in 1..<custom.count { XCTAssertGreaterThan(custom[i].cents, custom[i - 1].cents) }
     }
 
     @MainActor

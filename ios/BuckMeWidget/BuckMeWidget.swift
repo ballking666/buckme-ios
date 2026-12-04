@@ -13,10 +13,8 @@ private struct LedgerEntry: TimelineEntry {
         Calendar.current.isDate(snapshot.updatedAt, equalTo: date, toGranularity: .month) ? snapshot.monthExpenseCents : 0
     }
     var budgetProgress: Double { min(1, max(0, Double(month) / Double(max(1, snapshot.budgetCents)))) }
-    var nextMilestone: Int64 {
-        [Int64(100_000), 500_000, 1_500_000, 2_500_000].first { $0 > snapshot.macFundCents } ?? 2_500_000
-    }
-    var vaultProgress: Double { min(1, max(0, Double(snapshot.macFundCents) / Double(nextMilestone))) }
+    var vaultGoal: Int64 { max(10_000, snapshot.vaultGoalCents) }
+    var vaultProgress: Double { min(1, max(0, Double(snapshot.macFundCents) / Double(vaultGoal))) }
 }
 
 private struct LedgerTimeline: TimelineProvider {
@@ -24,7 +22,8 @@ private struct LedgerTimeline: TimelineProvider {
         let now = Date()
         return LedgerEntry(date: now, snapshot: BuckMeWidgetSnapshot(
             todayExpenseCents: 1_850, monthExpenseCents: 89_000, budgetCents: 300_000,
-            macFundCents: 125_000, moodRaw: "hopeful", updatedAt: now
+            macFundCents: 1_180_000, vaultGoalCents: 2_500_000, vaultGoalName: "储备金库",
+            moodRaw: "hopeful", updatedAt: now
         ))
     }
 
@@ -105,7 +104,7 @@ private struct LedgerWidgetView: View {
             today(color)
             Spacer(minLength: 1)
             HStack {
-                Label("Mac 金库", systemImage: "lock.fill")
+                Label(entry.snapshot.vaultGoalName, systemImage: "lock.fill").lineLimit(1)
                 Spacer(minLength: 2)
                 Text(entry.vaultProgress, format: .percent.precision(.fractionLength(0))).monospacedDigit()
             }
@@ -131,13 +130,13 @@ private struct LedgerWidgetView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             BuckMeHeroCard(padding: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Label("Mac 金库", systemImage: "lock.fill").font(.caption.bold())
+                    Label(entry.snapshot.vaultGoalName, systemImage: "lock.fill").font(.caption.bold()).lineLimit(1)
                     Spacer(minLength: 1)
                     Text(CurrencyFormat.groupedYuan(entry.snapshot.macFundCents))
                         .font(.system(.headline, design: .rounded, weight: .heavy).monospacedDigit())
                         .lineLimit(1).minimumScaleFactor(0.6)
-                    Text(entry.snapshot.macFundCents >= entry.nextMilestone ? "里程碑已达成" :
-                         "下一站 \(CurrencyFormat.compactMilestone(entry.nextMilestone))")
+                    Text(entry.snapshot.macFundCents >= entry.vaultGoal ? "金库已满仓" :
+                         "目标 \(CurrencyFormat.shortYuan(entry.vaultGoal))")
                         .font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.7)
                     BuckMeHeroMeter(value: entry.vaultProgress)
                 }

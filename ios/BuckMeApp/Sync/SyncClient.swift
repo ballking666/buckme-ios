@@ -10,6 +10,45 @@ struct SyncConfig: Codable {
     var remoteTutoringEarnedCents: Int64 = 0
     var remoteTutoringAllocatedCents: Int64 = 0
     var pendingBudgetCents: Int64?
+    var vaultGoalCents: Int64 = 2_500_000
+    var vaultGoalName: String = "储备金库"
+
+    enum CodingKeys: String, CodingKey {
+        case baseURLString, monthlyBudgetCents, lastSyncAt, remoteMacFundCents
+        case remoteTutoringEarnedCents, remoteTutoringAllocatedCents, pendingBudgetCents
+        case vaultGoalCents, vaultGoalName
+    }
+
+    init(baseURLString: String = "", monthlyBudgetCents: Int64 = 300_000, lastSyncAt: String? = nil,
+         remoteMacFundCents: Int64 = 0, remoteTutoringEarnedCents: Int64 = 0,
+         remoteTutoringAllocatedCents: Int64 = 0, pendingBudgetCents: Int64? = nil,
+         vaultGoalCents: Int64 = 2_500_000, vaultGoalName: String = "储备金库") {
+        self.baseURLString = baseURLString
+        self.monthlyBudgetCents = monthlyBudgetCents
+        self.lastSyncAt = lastSyncAt
+        self.remoteMacFundCents = remoteMacFundCents
+        self.remoteTutoringEarnedCents = remoteTutoringEarnedCents
+        self.remoteTutoringAllocatedCents = remoteTutoringAllocatedCents
+        self.pendingBudgetCents = pendingBudgetCents
+        self.vaultGoalCents = max(10_000, vaultGoalCents)
+        let trimmed = vaultGoalName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.vaultGoalName = trimmed.isEmpty ? "储备金库" : trimmed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        baseURLString = (try? c.decodeIfPresent(String.self, forKey: .baseURLString)) ?? ""
+        monthlyBudgetCents = (try? c.decodeIfPresent(Int64.self, forKey: .monthlyBudgetCents)) ?? 300_000
+        lastSyncAt = try? c.decodeIfPresent(String.self, forKey: .lastSyncAt)
+        remoteMacFundCents = (try? c.decodeIfPresent(Int64.self, forKey: .remoteMacFundCents)) ?? 0
+        remoteTutoringEarnedCents = (try? c.decodeIfPresent(Int64.self, forKey: .remoteTutoringEarnedCents)) ?? 0
+        remoteTutoringAllocatedCents = (try? c.decodeIfPresent(Int64.self, forKey: .remoteTutoringAllocatedCents)) ?? 0
+        pendingBudgetCents = try? c.decodeIfPresent(Int64.self, forKey: .pendingBudgetCents)
+        vaultGoalCents = max(10_000, (try? c.decodeIfPresent(Int64.self, forKey: .vaultGoalCents)) ?? 2_500_000)
+        let decodedName = (try? c.decodeIfPresent(String.self, forKey: .vaultGoalName)) ?? "储备金库"
+        let trimmed = decodedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        vaultGoalName = trimmed.isEmpty ? "储备金库" : trimmed
+    }
 }
 
 enum SyncWire {
@@ -250,7 +289,27 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
         next.baseURLString = address
         next.monthlyBudgetCents = config.monthlyBudgetCents
         next.pendingBudgetCents = config.pendingBudgetCents
+        next.vaultGoalCents = config.vaultGoalCents
+        next.vaultGoalName = config.vaultGoalName
         config = next
+    }
+
+    func saveVaultGoal(name: String, cents: Int64) {
+        guard cents >= 10_000 else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName = trimmed.isEmpty ? "储备金库" : String(trimmed.prefix(12))
+        var next = config
+        next.vaultGoalName = cleanName
+        next.vaultGoalCents = cents
+        config = next
+        let cached = BuckMeWidgetSnapshot.loadShared()
+        let calendar = Calendar.current
+        let today = calendar.isDateInToday(cached.updatedAt) ? cached.todayExpenseCents : 0
+        let month = calendar.isDate(cached.updatedAt, equalTo: .now, toGranularity: .month) ? cached.monthExpenseCents : 0
+        let mood = BuckMeLedgerService.riskProfile(monthExpenseCents: month, budgetCents: config.monthlyBudgetCents).mood
+        BuckMeLedgerService.writeWidgetSnapshot(todayExpenseCents: today, monthExpenseCents: month,
+            budgetCents: config.monthlyBudgetCents, macFundCents: cached.macFundCents,
+            vaultGoalCents: cleanName.isEmpty ? cents : cents, vaultGoalName: cleanName, mood: mood)
     }
 
     func saveMonthlyBudget(_ cents: Int64) {
@@ -265,7 +324,8 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
         let month = calendar.isDate(cached.updatedAt, equalTo: .now, toGranularity: .month) ? cached.monthExpenseCents : 0
         let mood = BuckMeLedgerService.riskProfile(monthExpenseCents: month, budgetCents: cents).mood
         BuckMeLedgerService.writeWidgetSnapshot(todayExpenseCents: today, monthExpenseCents: month,
-            budgetCents: cents, macFundCents: cached.macFundCents, mood: mood)
+            budgetCents: cents, macFundCents: cached.macFundCents,
+            vaultGoalCents: config.vaultGoalCents, vaultGoalName: config.vaultGoalName, mood: mood)
     }
 
     private static func baseURL(_ text: String) -> URL? {
@@ -441,6 +501,7 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
         let budget = config.monthlyBudgetCents
         let mood = BuckMeLedgerService.riskProfile(monthExpenseCents: stats.monthExpenseCents, budgetCents: budget).mood
         BuckMeLedgerService.writeWidgetSnapshot(todayExpenseCents: stats.todayExpenseCents,
-            monthExpenseCents: stats.monthExpenseCents, budgetCents: budget, macFundCents: stats.macFundCents, mood: mood)
+            monthExpenseCents: stats.monthExpenseCents, budgetCents: budget, macFundCents: stats.macFundCents,
+            vaultGoalCents: config.vaultGoalCents, vaultGoalName: config.vaultGoalName, mood: mood)
     }
 }

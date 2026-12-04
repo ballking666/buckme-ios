@@ -251,7 +251,7 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
         hapticPlayers.removeAll()
         guard hapticsRunning, let engine, hapticLevel != .off else { return }
         for cue in BuckMeCue.allCases {
-            if let pattern = try? hapticPattern(for: cue, pourDuration: 0.45) {
+            if let pattern = try? hapticPattern(for: cue, pourDuration: 0.75) {
                 hapticPlayers[cue] = try? engine.makePlayer(with: pattern)
             }
         }
@@ -306,7 +306,7 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
     }
 
     func play(_ cue: BuckMeCue) {
-        if cue == .vaultPourStart { playVaultPour(duration: 0.45); return }
+        if cue == .vaultPourStart { playVaultPour(duration: 0.75); return }
         guard hapticLevel != .off || soundLevel != .off else { return }
         playSound(cue)
         playHaptic(cue)
@@ -326,7 +326,7 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
         if supportsHaptics && !hapticsRunning { prepareHaptics() }
         if hapticsRunning, let engine {
             do {
-                if length == 0.45 { pouringHaptic = hapticPlayers[.vaultPourStart] }
+                if length == 0.75 { pouringHaptic = hapticPlayers[.vaultPourStart] }
                 else { pouringHaptic = try engine.makePlayer(with: hapticPattern(for: .vaultPourStart, pourDuration: length)) }
                 if let pouringHaptic { try pouringHaptic.start(atTime: CHHapticTimeImmediate); return }
             } catch { pouringHaptic = nil }

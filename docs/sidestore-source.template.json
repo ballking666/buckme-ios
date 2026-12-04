@@ -7,7 +7,7 @@
       "name": "buckme",
       "bundleIdentifier": "com.ballking666.buckme",
       "developerName": "buckme",
-      "localizedDescription": "零广告原生私人记账本。支持 Core Haptics 触感音效、亮暗双模、Mac 储蓄金库、操作按钮快捷记账与双端同步。",
+      "localizedDescription": "零广告原生私人记账本。支持满血触感音效、亮暗双模、自定义储备金库、月度战报图、操作按钮 1 秒记账与双端同步。",
       "iconURL": "https://example.org/AppIcon.png",
       "tintColor": "6228BA",
       "appPermissions": {

@@ -5,6 +5,8 @@ struct BuckMeWidgetSnapshot: Codable {
     var monthExpenseCents: Int64
     var budgetCents: Int64
     var macFundCents: Int64
+    var vaultGoalCents: Int64 = 2_500_000
+    var vaultGoalName: String = "储备金库"
     var moodRaw: String
     var updatedAt: Date
 
@@ -16,6 +18,39 @@ struct BuckMeWidgetSnapshot: Codable {
         return shared
     }
 
+    init(todayExpenseCents: Int64, monthExpenseCents: Int64, budgetCents: Int64,
+         macFundCents: Int64, vaultGoalCents: Int64 = 2_500_000, vaultGoalName: String = "储备金库",
+         moodRaw: String, updatedAt: Date) {
+        self.todayExpenseCents = todayExpenseCents
+        self.monthExpenseCents = monthExpenseCents
+        self.budgetCents = budgetCents
+        self.macFundCents = macFundCents
+        self.vaultGoalCents = max(10_000, vaultGoalCents)
+        let trimmed = vaultGoalName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.vaultGoalName = trimmed.isEmpty ? "储备金库" : trimmed
+        self.moodRaw = moodRaw
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case todayExpenseCents, monthExpenseCents, budgetCents, macFundCents
+        case vaultGoalCents, vaultGoalName, moodRaw, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        todayExpenseCents = try c.decode(Int64.self, forKey: .todayExpenseCents)
+        monthExpenseCents = try c.decode(Int64.self, forKey: .monthExpenseCents)
+        budgetCents = try c.decode(Int64.self, forKey: .budgetCents)
+        macFundCents = try c.decode(Int64.self, forKey: .macFundCents)
+        vaultGoalCents = max(10_000, (try? c.decodeIfPresent(Int64.self, forKey: .vaultGoalCents)) ?? 2_500_000)
+        let decodedName = (try? c.decodeIfPresent(String.self, forKey: .vaultGoalName)) ?? "储备金库"
+        let trimmed = decodedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        vaultGoalName = trimmed.isEmpty ? "储备金库" : trimmed
+        moodRaw = try c.decode(String.self, forKey: .moodRaw)
+        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+    }
+
     func saveShared() {
         if let data = try? JSONEncoder().encode(self) { Self.defaults.set(data, forKey: Self.key) }
     }
@@ -24,6 +59,7 @@ struct BuckMeWidgetSnapshot: Codable {
         if let data = defaults.data(forKey: key),
            let saved = try? JSONDecoder().decode(Self.self, from: data) { return saved }
         return Self(todayExpenseCents: 0, monthExpenseCents: 0, budgetCents: 300_000,
-                    macFundCents: 0, moodRaw: "hopeful", updatedAt: .distantPast)
+                    macFundCents: 0, vaultGoalCents: 2_500_000, vaultGoalName: "储备金库",
+                    moodRaw: "hopeful", updatedAt: .distantPast)
     }
 }

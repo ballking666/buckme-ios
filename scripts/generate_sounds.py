@@ -37,10 +37,10 @@ def render_sounds():
                 + 0.18 * contact * np.exp(-t / 0.0024))
 
     def charge(t):
-        body = bell(t, 215, 0.65, bend=820, attack=0.045)
-        overtone = bell(t, 430, 0.42, bend=1640, attack=0.065)
-        bubbles = sum(0.32 * bell(t, f, 0.032, start, bend=2100)
-                      for start, f in [(0.065, 460), (0.18, 590), (0.30, 740)])
+        body = bell(t, 200, 0.95, bend=620, attack=0.045)
+        overtone = bell(t, 400, 0.62, bend=1240, attack=0.065)
+        bubbles = sum(0.32 * bell(t, f, 0.036, start, bend=1900)
+                      for start, f in [(0.08, 440), (0.22, 540), (0.38, 660), (0.55, 810)])
         return body + 0.36 * overtone + bubbles
 
     # Mastered to clear, punchy UI levels (-5.0 to -1.5 dBFS); in-app SoundLevel scales smoothly.
@@ -52,7 +52,7 @@ def render_sounds():
          + 0.88 * glass(t, 987.767, 0.042, 0.044) + 0.14 * bell(t, 2637, 0.034, 0.058)),
         ("cash_in", 210, -2.0, lambda t: 0.55 * glass(t, 1840, 0, 0.024)
          + sum(0.78 * glass(t, f, s, 0.055) for f, s in [(659.255, 0.014), (830.609, 0.053), (987.767, 0.089)])),
-        ("vault_pour", 450, -3.5, charge),
+        ("vault_pour", 750, -3.5, charge),
         ("vault_lock", 115, -2.0, lambda t: bell(t, 246, 0.022, bend=-780)
          + 0.56 * glass(t, 1380, 0.003, 0.018) + 0.62 * bell(t, 740, 0.022, 0.025)),
         ("budget_bonk", 150, -2.5, lambda t: bell(t, 345, 0.030, bend=-1700)

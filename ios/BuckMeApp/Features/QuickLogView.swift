@@ -133,8 +133,16 @@ struct QuickLogView: View {
                 .font(.system(size: 27, weight: .black, design: .rounded))
                 .foregroundStyle(BuckMeTheme.ink)
             Spacer()
+            Button {
+                editingNote = false
+                showsCategories = true
+                HapticChoreographer.shared.play(.categoryDetent)
+            } label: {
+                Image(systemName: "square.grid.2x2").frame(width: 40, height: 40)
+            }
+            .accessibilityLabel("管理分类")
             Button { showsSettings = true } label: {
-                Image(systemName: "gearshape").frame(width: 44, height: 44)
+                Image(systemName: "gearshape").frame(width: 40, height: 40)
             }
             .accessibilityLabel("设置")
         }
@@ -155,9 +163,9 @@ struct QuickLogView: View {
                     Spacer(minLength: 0)
                     if engine.currentCents >= 100_000 {
                         HStack(spacing: 2) {
-                            Image(systemName: "bolt.fill")
+                            Image(systemName: "flame.fill")
                                 .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
-                            Text("大额直付")
+                            Text("大出血")
                         }
                         .font(.caption2.bold()).foregroundStyle(Color(hex: "#FFE2A1"))
                         .fixedSize()
@@ -228,7 +236,7 @@ struct QuickLogView: View {
     private var categoryGrid: some View {
         let active = choices
         let selectedID = selection?.id
-        let columns = type == .income ? min(5, active.count + 1) : 5
+        let columns = type == .income ? min(4, max(2, active.count)) : 4
         return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns), spacing: 6) {
             ForEach(active, id: \.id) { category in
                 let selected = selectedID == category.id
@@ -241,25 +249,17 @@ struct QuickLogView: View {
                 .buttonStyle(BuckMePressStyle())
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            Button {
-                editingNote = false
-                showsCategories = true
-                HapticChoreographer.shared.play(.categoryDetent)
-            } label: {
-                categoryTile("管理", icon: "slider.horizontal.3", color: BuckMeTheme.muted, selected: false)
-            }
-            .buttonStyle(BuckMePressStyle()).accessibilityLabel("管理分类")
         }
     }
 
     private func categoryTile(_ title: String, icon: String, color: Color, selected: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        return VStack(spacing: 4) {
-            Image(systemName: icon).font(.system(size: 17, weight: .semibold)).foregroundStyle(color)
+        return VStack(spacing: 3) {
+            Image(systemName: icon).font(.system(size: 16, weight: .semibold)).foregroundStyle(color)
             Text(title).font(.caption2.weight(selected ? .bold : .medium))
-                .foregroundStyle(BuckMeTheme.ink).lineLimit(1).minimumScaleFactor(0.7)
+                .foregroundStyle(BuckMeTheme.ink).lineLimit(1).minimumScaleFactor(0.75)
         }
-        .frame(maxWidth: .infinity, minHeight: 54)
+        .frame(maxWidth: .infinity, minHeight: 46)
         .background {
             ZStack {
                 shape.fill(selected ? BuckMeTheme.cardElevated : BuckMeTheme.card)
@@ -376,7 +376,7 @@ struct QuickLogView: View {
         HapticChoreographer.shared.play(crossedBudget ? .budgetWall : (type == .income ? .incomeConfirm : .expenseConfirm))
         let signed = CurrencyFormat.groupedYuan(type == .income ? amount : -amount, signed: true)
         withAnimation(.easeOut(duration: 0.18)) {
-            notice = Notice(text: crossedBudget ? "已记 \(signed) · 已超本月预算" : "已记 \(signed) · \(category.name)")
+            notice = Notice(text: crossedBudget ? "已记 \(signed) · 本月已爆仓" : "已记 \(signed) · \(category.name)")
             engine.clear()
             note = ""
             customDate = nil

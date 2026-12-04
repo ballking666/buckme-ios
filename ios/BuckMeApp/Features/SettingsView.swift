@@ -20,6 +20,7 @@ struct SettingsView: View {
     @State private var connectionOK: Bool?
     @State private var selectedCue: BuckMeCue?
     @State private var auditionCount = 0
+    @State private var learnedMerchantCount = MerchantCategoryMemory.count
 
     var body: some View {
         ScrollView {
@@ -42,7 +43,7 @@ struct SettingsView: View {
                     }
                 }
                 controlCard("关于 buckme", symbol: "info.circle.fill") {
-                    Text("本地优先，零广告，不收全福银行式手续费。")
+                    Text("零广告，不推理财，不收全福银行式手续费。")
                         .font(.footnote).foregroundStyle(BuckMeTheme.muted)
                 }
             }
@@ -201,6 +202,25 @@ struct SettingsView: View {
                     Image(systemName: "chevron.right").font(.caption)
                 }
                 .contentShape(Rectangle())
+            }
+            Divider()
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("智能分类记忆").font(.subheadline.weight(.medium))
+                    Text(learnedMerchantCount == 0
+                         ? "编辑账单改分类后，会自动记住同商户偏好"
+                         : "已记住 \(learnedMerchantCount) 个常用商户分类")
+                        .font(.caption).foregroundStyle(BuckMeTheme.muted)
+                }
+                Spacer()
+                if learnedMerchantCount > 0 {
+                    Button("清空", role: .destructive) {
+                        MerchantCategoryMemory.clear()
+                        learnedMerchantCount = 0
+                        HapticChoreographer.shared.play(.undoSnap)
+                    }
+                    .font(.caption.weight(.semibold))
+                }
             }
         }
     }

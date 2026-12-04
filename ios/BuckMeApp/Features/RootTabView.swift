@@ -93,12 +93,14 @@ enum LedgerBook {
         let month = monthRows(rows, containing: now)
         let today = month.filter { Calendar.current.isDate($0.occurredAt, inSameDayAs: now) }
         let spent = total(.expense, in: month)
-        let budget = SyncManager.shared.config.monthlyBudgetCents
+        let cfg = SyncManager.shared.config
+        let budget = cfg.monthlyBudgetCents
         let profile = BuckMeLedgerService.riskProfile(monthExpenseCents: spent, budgetCents: budget)
         // 写入共享快照时，服务会一并通知 WidgetCenter 刷新时间线。
         BuckMeLedgerService.writeWidgetSnapshot(
             todayExpenseCents: total(.expense, in: today), monthExpenseCents: spent,
-            budgetCents: budget, macFundCents: vaultBalance(in: rows), mood: profile.mood
+            budgetCents: budget, macFundCents: vaultBalance(in: rows),
+            vaultGoalCents: cfg.vaultGoalCents, vaultGoalName: cfg.vaultGoalName, mood: profile.mood
         )
     }
 

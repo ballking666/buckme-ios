@@ -110,7 +110,7 @@ describe("sync", () => {
     const { data } = await call("sync/pull");
     expect(Object.keys(data).sort()).toEqual(["categories", "ok", "server_time", "transactions", "vault"]);
     expect(data.transactions).toEqual([]);
-    expect(data.categories).toHaveLength(12);
+    expect(data.categories).toHaveLength(15);
     expect(data.categories[1]).toMatchObject({ id: "coffee", name: "奶茶咖啡", is_archived: false });
     expect(data.categories[0]).not.toHaveProperty("changed_ms");
     expect(data.vault).toMatchObject({ mac_fund_cents: 0, tutoring_earned_cents: 0, tutoring_allocated_cents: 0, monthly_budget_cents: 300000 });
