@@ -10,7 +10,7 @@ private struct LedgerEntry: TimelineEntry {
         Calendar.current.isDate(snapshot.updatedAt, inSameDayAs: date) ? snapshot.todayExpenseCents : 0
     }
     var month: Int64 {
-        Calendar.current.isDate(snapshot.updatedAt, equalTo: date, toGranularity: .month) ? snapshot.monthExpenseCents : 0
+        snapshot.monthExpense(on: date)
     }
     var budgetProgress: Double { min(1, max(0, Double(month) / Double(max(1, snapshot.budgetCents)))) }
     var vaultGoal: Int64 { max(10_000, snapshot.vaultGoalCents) }

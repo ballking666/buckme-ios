@@ -295,6 +295,208 @@ final class BuckMeCoreTests: XCTestCase {
         for i in 1..<custom.count { XCTAssertGreaterThan(custom[i].cents, custom[i - 1].cents) }
     }
 
+    private var utc: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        return calendar
+    }
+
+    private func date(_ year: Int, _ month: Int, _ day: Int, hour: Int = 0, in calendar: Calendar? = nil) -> Date {
+        (calendar ?? utc).date(from: DateComponents(year: year, month: month, day: day, hour: hour))!
+    }
+
+    private func rule(_ cadence: RecurringCadence, from start: Date) -> RecurringRule {
+        RecurringRule(id: "rent0001", title: "房租", typeRaw: "expense", amountCents: 5400,
+                      categoryId: "daily", cadence: cadence, startDate: start)
+    }
+
+    func testNaturalBillingCycleMatchesCalendarMonth() {
+        let anchor = date(2026, 12, 15, hour: 16)
+        let cycle = BillingCycle.interval(containing: anchor, startDay: 1, calendar: utc)
+        XCTAssertEqual(cycle, utc.dateInterval(of: .month, for: anchor))
+        XCTAssertEqual(BillingCycle.title(for: cycle, startDay: 1, calendar: utc), "2026年12月")
+        XCTAssertEqual(BillingCycle.days(in: cycle, calendar: utc).count, 31)
+        XCTAssertEqual(BillingCycle.clampedStartDay(-1), 1)
+        XCTAssertEqual(BillingCycle.clampedStartDay(31), 28)
+    }
+
+    func testCustomBillingCycleBoundariesAndYearShift() {
+        let before = BillingCycle.interval(containing: date(2026, 12, 14, hour: 23), startDay: 15, calendar: utc)
+        XCTAssertEqual(before.start, date(2026, 11, 15))
+        XCTAssertEqual(before.end, date(2026, 12, 15))
+        XCTAssertEqual(BillingCycle.title(for: before, startDay: 15, calendar: utc), "11/15 – 12/14")
+        XCTAssertTrue(BillingCycle.contains(before.start, in: before))
+        XCTAssertFalse(BillingCycle.contains(before.end, in: before))
+        let after = BillingCycle.interval(containing: before.end, startDay: 15, calendar: utc)
+        XCTAssertEqual(after.end, date(2027, 1, 15))
+        XCTAssertEqual(BillingCycle.interval(containing: date(2027, 1, 1), startDay: 15, calendar: utc), after)
+        XCTAssertEqual(BillingCycle.shift(before.end, byCycles: 1, startDay: 15, calendar: utc), after.end)
+        XCTAssertEqual(BillingCycle.shift(after.end, byCycles: -1, startDay: 15, calendar: utc), after.start)
+    }
+
+    func testCycleDaysIncludeLeapDayAndStayAtLocalMidnightAcrossDST() {
+        var local = utc
+        local.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        for (year, count) in [(2023, 28), (2024, 29)] {
+            let cycle = BillingCycle.interval(containing: date(year, 3, 1, in: local), startDay: 15, calendar: local)
+            let days = BillingCycle.days(in: cycle, calendar: local)
+            XCTAssertEqual(days.count, count)
+            XCTAssertEqual(days.first, date(year, 2, 15, in: local))
+            XCTAssertEqual(days.last, date(year, 3, 14, in: local))
+            XCTAssertEqual(days, days.sorted())
+            XCTAssertTrue(days.allSatisfy { $0 == local.startOfDay(for: $0) })
+            if year == 2024 { XCTAssertTrue(days.contains(date(2024, 2, 29, in: local))) }
+        }
+    }
+
+    func testMonthlyRecurrenceClampsAtShortMonthEnd() {
+        for (year, februaryEnd) in [(2023, 28), (2024, 29)] {
+            let rent = rule(.monthly(day: 31), from: date(year, 2, 1))
+            let due = RecurringEngine.dueOccurrences(for: rent, upTo: date(year, 4, 30), calendar: utc)
+            XCTAssertEqual(due.map(\.key), ["\(year)-02-\(februaryEnd)", "\(year)-03-31", "\(year)-04-30"])
+            XCTAssertEqual(due.map(\.date), [date(year, 2, februaryEnd), date(year, 3, 31), date(year, 4, 30)])
+        }
+        XCTAssertEqual(RecurringCadence.monthly(day: 40).clamped, .monthly(day: 31))
+        XCTAssertEqual(RecurringCadence.monthly(day: 0).clamped, .monthly(day: 1))
+    }
+
+    func testWeeklyRecurrenceUsesLocalWeekdayAndInclusiveStart() {
+        var local = utc
+        local.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        var weekly = rule(.weekly(weekday: 2), from: date(2026, 11, 30, hour: 18, in: local))
+        let now = date(2026, 12, 14, in: local)
+        func keys() -> [String] {
+            RecurringEngine.dueOccurrences(for: weekly, upTo: now, calendar: local).map(\.key)
+        }
+        XCTAssertEqual(keys(), ["2026-11-30", "2026-12-07", "2026-12-14"])
+        weekly.lastAppliedKey = "2026-12-07"
+        XCTAssertEqual(keys(), ["2026-12-14"])
+        weekly.isEnabled = false
+        XCTAssertTrue(keys().isEmpty)
+        XCTAssertEqual(RecurringCadence.weekly(weekday: 0).clamped, .weekly(weekday: 1))
+        XCTAssertEqual(RecurringCadence.weekly(weekday: 8).clamped, .weekly(weekday: 7))
+    }
+
+    func testRecurrenceOnlyLooksBackNinetyCalendarDaysIncludingToday() {
+        let now = date(2026, 12, 31, hour: 12)
+        let first = utc.date(byAdding: .day, value: -89, to: utc.startOfDay(for: now))!
+        let old = date(2020, 1, 1)
+        var dates: [Date] = []
+        for weekday in 1...7 {
+            let weekly = rule(.weekly(weekday: weekday), from: old)
+            dates += RecurringEngine.dueOccurrences(for: weekly, upTo: now, calendar: utc).map(\.date)
+        }
+        XCTAssertEqual(dates.count, 90)
+        XCTAssertEqual(Set(dates).count, 90)
+        XCTAssertEqual(dates.min(), first)
+        XCTAssertEqual(dates.max(), utc.startOfDay(for: now))
+        let future = rule(.monthly(day: 1), from: date(2027, 1, 1))
+        XCTAssertTrue(RecurringEngine.dueOccurrences(for: future, upTo: now, calendar: utc).isEmpty)
+    }
+
+    @MainActor
+    func testRecurringBatchUsesManualSourceAndNeverRevivesTombstones() throws {
+        let store = try ModelContainer(for: BuckMeCategory.self, BuckMeTransaction.self,
+                                       configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = ModelContext(store)
+        let start = date(2026, 12, 1)
+        let rent = rule(.weekly(weekday: 3), from: start)
+        var rules = [rent]
+        let firstID = RecurringEngine.transactionID(ruleID: rent.id, dateKey: "2026-12-01")
+        XCTAssertEqual(firstID, "rec-rent0001-2026-12-01")
+        XCTAssertEqual(RecurringEngine.applyDueRules(rules: &rules, in: context, now: start, calendar: utc), 1)
+        let first = try XCTUnwrap(context.fetch(FetchDescriptor<BuckMeTransaction>()).first)
+        XCTAssertEqual(first.id, firstID)
+        XCTAssertEqual(first.sourceRaw, "manual")
+        XCTAssertEqual(first.note, rent.title)
+        XCTAssertEqual(first.amountCents, rent.amountCents)
+        XCTAssertTrue(first.needsSync)
+        first.deletedAt = date(2026, 12, 2)
+        first.updatedAt = first.deletedAt!
+        try context.save()
+
+        let reopened = ModelContext(store)
+        rules = [rent] // Simulate a stale rules checkpoint after the ledger was saved.
+        let next = date(2026, 12, 8)
+        XCTAssertEqual(RecurringEngine.applyDueRules(rules: &rules, in: reopened, now: next, calendar: utc), 1)
+        XCTAssertEqual(rules[0].lastAppliedKey, "2026-12-08")
+        XCTAssertEqual(RecurringEngine.applyDueRules(rules: &rules, in: reopened, now: next, calendar: utc), 0)
+        let rows = try reopened.fetch(FetchDescriptor<BuckMeTransaction>())
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertNotNil(rows.first { $0.id == firstID }?.deletedAt)
+        let live = try XCTUnwrap(rows.first { $0.deletedAt == nil })
+        XCTAssertEqual(live.id, "rec-rent0001-2026-12-08")
+        XCTAssertEqual(TransactionDTO(live).source, "manual")
+    }
+
+    @MainActor
+    func testRecurringStorePersistsEditsTogglesAndDeletion() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RecurringStore(defaults: defaults)
+        var rent = rule(.monthly(day: 31), from: date(2026, 1, 1))
+        rent.lastAppliedKey = "2026-04-30"
+        store.add(rent)
+        rent.title = "新房租"
+        rent.lastAppliedKey = nil
+        store.update(rent)
+        store.toggle(rent.id)
+        let reopened = RecurringStore(defaults: defaults)
+        let saved = try XCTUnwrap(reopened.rules.first)
+        XCTAssertFalse(saved.isEnabled)
+        XCTAssertEqual(saved.title, "新房租")
+        XCTAssertEqual(saved.lastAppliedKey, "2026-04-30")
+        reopened.delete(rent.id)
+        XCTAssertTrue(RecurringStore(defaults: defaults).rules.isEmpty)
+    }
+
+    @MainActor
+    func testAmountMaskAndLaunchPreferenceAreIndependent() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let privacy = PrivacyManager(defaults: defaults)
+        XCTAssertEqual(privacy.mask("-¥1,234.56"), "-¥1,234.56")
+        privacy.hideOnLaunch = true
+        XCTAssertFalse(privacy.hideAmounts)
+        let relaunched = PrivacyManager(defaults: defaults)
+        XCTAssertEqual(relaunched.mask("-¥1,234.56"), "¥****")
+        relaunched.hideAmounts = false
+        XCTAssertEqual(relaunched.mask("¥0.00"), "¥0.00")
+        XCTAssertTrue(relaunched.hideOnLaunch)
+    }
+
+    @MainActor
+    func testCycleFlowsThroughConfigStatsWidgetAndReport() throws {
+        XCTAssertEqual(try JSONDecoder().decode(SyncConfig.self, from: Data("{}".utf8)).cycleStartDay, 1)
+        let config = SyncConfig(cycleStartDay: 15)
+        XCTAssertEqual(try JSONDecoder().decode(SyncConfig.self, from: JSONEncoder().encode(config)).cycleStartDay, 15)
+        let now = date(2026, 12, 3, in: .current)
+        let start = date(2026, 11, 15, in: .current)
+        let end = date(2026, 12, 15, in: .current)
+        let rows = [row(.expense, 1900), row(.expense, 1900), row(.expense, 9000), row(.expense, 9000)]
+        rows[0].occurredAt = start
+        rows[1].occurredAt = now
+        rows[2].occurredAt = end
+        rows[3].occurredAt = now
+        rows[3].deletedAt = now
+        let stats = BuckMeStoreStats(transactions: rows, remoteBaseCents: nil, now: now, cycleStartDay: 15)
+        XCTAssertEqual(stats.todayExpenseCents, 1900)
+        XCTAssertEqual(stats.monthExpenseCents, 3800)
+        let report = MonthlyReportData.build(month: now, monthRows: rows, allTransactions: rows,
+                                             categories: [], config: config, now: now)
+        XCTAssertEqual(report.monthTitle, "11/15 – 12/14")
+        XCTAssertEqual(report.txCount, 2)
+        XCTAssertEqual(report.expenseCents, 3800)
+        XCTAssertEqual(report.dailyAverageCents, 200)
+        XCTAssertEqual(report.topSlices.first?.cents, 3800)
+        let snapshot = BuckMeWidgetSnapshot(todayExpenseCents: 1900, monthExpenseCents: 3800, budgetCents: 10_000,
+                                           macFundCents: 0, cycleStartDay: 15, moodRaw: "hopeful", updatedAt: start)
+        XCTAssertEqual(snapshot.monthExpense(on: now), 3800)
+        XCTAssertEqual(snapshot.monthExpense(on: end), 0)
+    }
+
     @MainActor
     private func row(_ type: BuckMeTxType, _ cents: Int64, synced: Bool = false) -> BuckMeTransaction {
         BuckMeTransaction(typeRaw: type.rawValue, amountCents: cents,

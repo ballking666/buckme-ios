@@ -7,6 +7,7 @@ struct VaultView: View {
     @Environment(\.modelContext) private var context
     @Query private var transactions: [BuckMeTransaction]
     @ObservedObject private var sync = SyncManager.shared
+    @ObservedObject private var privacy = PrivacyManager.shared
     @State private var quickCents: Int64? = 10_000
     @State private var custom = ""
     @State private var showsEmergency = false
@@ -46,7 +47,7 @@ struct VaultView: View {
                                 HapticChoreographer.shared.play(.categoryDetent)
                                 showsGoalEditor = true
                             } label: {
-                                Label("目标 \(CurrencyFormat.shortYuan(goalCents))", systemImage: "flag.fill")
+                                Label("目标 \(privacy.mask(CurrencyFormat.shortYuan(goalCents)))", systemImage: "flag.fill")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(BuckMeTheme.purpleDark)
                                     .padding(.horizontal, 10).padding(.vertical, 6)
@@ -55,7 +56,7 @@ struct VaultView: View {
                             .buttonStyle(BuckMePressStyle())
                             .accessibilityLabel("设置存款目标")
                         }
-                        Text(CurrencyFormat.groupedYuan(balance))
+                        Text(privacy.mask(CurrencyFormat.groupedYuan(balance)))
                             .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
                             .lineLimit(1).minimumScaleFactor(0.45)
                             .foregroundStyle(BuckMeTheme.purpleDark)
@@ -66,7 +67,8 @@ struct VaultView: View {
                         VaultHoldButton(title: "按住锁进金库", duration: 0.75, withdrawal: false,
                                         enabled: amount != nil, action: deposit)
                         if let status {
-                            Text(status).font(.subheadline.weight(.medium)).foregroundStyle(BuckMeTheme.purpleDark)
+                            Text(status.contains("¥") ? privacy.mask(status) : status)
+                                .font(.subheadline.weight(.medium)).foregroundStyle(BuckMeTheme.purpleDark)
                         }
                     }
                     .foregroundStyle(BuckMeTheme.ink).padding(16)
@@ -111,17 +113,18 @@ struct VaultView: View {
                     Text("buckme · 活期").font(.headline)
                     Spacer()
                     Image(systemName: "wave.3.right").accessibilityHidden(true)
+                    AmountVisibilityButton(privacy: privacy)
                 }
                 Text("活期余额").font(.caption).padding(.top, 9)
-                Text(CurrencyFormat.groupedYuan(checking))
+                Text(privacy.mask(CurrencyFormat.groupedYuan(checking)))
                     .font(.system(size: 32, weight: .heavy, design: .rounded).monospacedDigit())
                     .lineLimit(1).minimumScaleFactor(0.6)
                 HStack {
                     Text(hasTutoring ? "家教课费总计" : "本月净结余")
                     Spacer()
-                    Text(hasTutoring
+                    Text(privacy.mask(hasTutoring
                          ? CurrencyFormat.groupedYuan(sync.config.remoteTutoringEarnedCents)
-                         : CurrencyFormat.groupedYuan(monthNet, signed: true))
+                         : CurrencyFormat.groupedYuan(monthNet, signed: true)))
                         .monospacedDigit()
                 }
                 .font(.footnote.weight(.semibold)).padding(.top, 7)
@@ -144,7 +147,7 @@ struct VaultView: View {
         }
         return LiquidVaultView(progress: progress, height: 150)
             .overlay(alignment: .topLeading) {
-                Text("\(Int(progress * 100))% · \(caption)")
+                Text("\(Int(progress * 100))% · \(next == nil ? caption : privacy.mask(caption))")
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(BuckMeTheme.ink).padding(.horizontal, 10).padding(.vertical, 6)
                     .background(.regularMaterial, in: Capsule())
@@ -161,12 +164,12 @@ struct VaultView: View {
         HStack(spacing: 4) {
             ForEach(milestones, id: \.cents) { step in
                 let reached = balance >= step.cents
-                Label(step.label, systemImage: reached ? "checkmark.circle.fill" : "lock.fill")
+                Label(privacy.mask(step.label), systemImage: reached ? "checkmark.circle.fill" : "lock.fill")
                     .font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.7)
                     .foregroundStyle(reached ? BuckMeTheme.purpleDark : BuckMeTheme.muted)
                     .frame(maxWidth: .infinity).padding(.vertical, 6)
                     .background((reached ? BuckMeTheme.purple : BuckMeTheme.stone).opacity(0.12), in: Capsule())
-                    .accessibilityLabel("\(step.label)，\(reached ? "已达到" : "未达到")")
+                    .accessibilityLabel("\(privacy.mask(step.label))，\(reached ? "已达到" : "未达到")")
             }
         }
     }
@@ -237,7 +240,7 @@ struct VaultView: View {
                             .font(.subheadline.weight(.semibold))
                     }
                     TextField("取出金额（元）", text: $withdrawal).keyboardType(.decimalPad)
-                } footer: { Text("最多可取 \(CurrencyFormat.groupedYuan(balance))") }
+                } footer: { Text("最多可取 \(privacy.mask(CurrencyFormat.groupedYuan(balance)))") }
                 if let withdrawalError { Text(withdrawalError).foregroundStyle(BuckMeTheme.danger) }
                 Button("确认撬走", role: .destructive) { withdraw() }
                     .disabled(!validWithdrawal)

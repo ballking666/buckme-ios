@@ -46,9 +46,10 @@ struct MonthlyReportData {
     }
 
     @MainActor
-    static func build(month: Date, monthRows: [BuckMeTransaction], allTransactions: [BuckMeTransaction],
-                      categories: [BuckMeCategory], config: SyncConfig) -> MonthlyReportData {
-        let cal = Calendar.current
+    static func build(month: Date, monthRows suppliedRows: [BuckMeTransaction], allTransactions: [BuckMeTransaction],
+                      categories: [BuckMeCategory], config: SyncConfig, now: Date = .now) -> MonthlyReportData {
+        let interval = BillingCycle.interval(containing: month, startDay: config.cycleStartDay)
+        let monthRows = LedgerBook.monthRows(suppliedRows, containing: month, startDay: config.cycleStartDay)
         let expense = LedgerBook.total(.expense, in: monthRows)
         let income = LedgerBook.total(.income, in: monthRows)
         let vaultIn = LedgerBook.total(.vaultIn, in: monthRows)
@@ -56,13 +57,9 @@ struct MonthlyReportData {
         let risk = BuckMeLedgerService.riskProfile(monthExpenseCents: expense, budgetCents: budget)
         let status = risk.isOverBudget ? "彻底爆仓" : (risk.mood == .glum ? "濒临红线" : "财务稳健")
 
-        let daysElapsed: Int
-        if cal.isDate(month, equalTo: .now, toGranularity: .month) {
-            daysElapsed = max(1, cal.component(.day, from: .now))
-        } else {
-            daysElapsed = max(1, cal.range(of: .day, in: .month, for: month)?.count ?? 30)
-        }
-        let dailyAvg = expense / Int64(daysElapsed)
+        let days = BillingCycle.days(in: interval)
+        let daysElapsed = BillingCycle.contains(now, in: interval) ? days.prefix { $0 <= now }.count : days.count
+        let dailyAvg = expense / Int64(max(1, daysElapsed))
 
         let catMap: [String: BuckMeCategory] = Dictionary(categories.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let expenses = monthRows.filter { $0.typeRaw == BuckMeTxType.expense.rawValue }
@@ -102,7 +99,7 @@ struct MonthlyReportData {
             verdict = "花得克制，钱包状态良好。"
         }
 
-        let title = month.formatted(.dateTime.year().month().locale(Locale(identifier: "zh_CN")))
+        let title = BillingCycle.title(for: interval, startDay: config.cycleStartDay)
         let vaultBal = LedgerBook.vaultBalance(in: allTransactions)
         return MonthlyReportData(
             monthTitle: title, expenseCents: expense, incomeCents: income, vaultInCents: vaultIn,
@@ -142,7 +139,8 @@ struct MonthlyReportSheet: View {
                         .padding(.horizontal, 16)
 
                     if let image = renderedImage {
-                        ShareLink(item: ReportPNGTransfer(image: image, filename: "buckme-\(data.monthTitle)-战报.png"),
+                        let fileTitle = data.monthTitle.replacingOccurrences(of: "/", with: "-")
+                        ShareLink(item: ReportPNGTransfer(image: image, filename: "buckme-\(fileTitle)-战报.png"),
                                   preview: SharePreview("buckme \(data.monthTitle) 账单战报", image: Image(uiImage: image))) {
                             Label("保存或分享战报图", systemImage: "square.and.arrow.up")
                                 .font(.headline)

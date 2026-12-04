@@ -3,20 +3,29 @@ import Foundation
 import SwiftData
 import SwiftUI
 
+enum LedgerChartMode: String, CaseIterable {
+    case breakdown, trend, calendar
+}
+
 @MainActor
 struct LedgerView: View {
+    let onBackfillDate: (Date) -> Void
     @Environment(\.modelContext) private var context
     @Query(sort: \BuckMeTransaction.occurredAt, order: .reverse) private var transactions: [BuckMeTransaction]
     @Query(sort: \BuckMeCategory.sortOrder) private var categories: [BuckMeCategory]
     @ObservedObject private var sync = SyncManager.shared
+    @ObservedObject private var privacy = PrivacyManager.shared
     @State private var month = Date()
     @State private var search = ""
-    @State private var showsTrend = false
+    @State private var chartMode = LedgerChartMode.breakdown
+    @State private var selectedDay: Date?
     @State private var filterID: String?
     @State private var editing: BuckMeTransaction?
     @State private var showsReport = false
     @State private var deletions: [UndoDeletion] = []
     @State private var failedToSave = false
+
+    init(onBackfillDate: @escaping (Date) -> Void) { self.onBackfillDate = onBackfillDate }
 
     private struct UndoDeletion: Identifiable {
         let id = UUID()
@@ -29,9 +38,14 @@ struct LedgerView: View {
         let rows: [BuckMeTransaction]
     }
 
+    private var interval: DateInterval {
+        BillingCycle.interval(containing: month, startDay: sync.config.cycleStartDay)
+    }
+
     private func groups(in rows: [BuckMeTransaction], categories: [String: BuckMeCategory]) -> [DayGroup] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = rows.filter { row in
+            if let selectedDay, !Calendar.current.isDate(row.occurredAt, inSameDayAs: selectedDay) { return false }
             if let filterID, row.categoryId != filterID || row.typeRaw != BuckMeTxType.expense.rawValue { return false }
             return query.isEmpty || row.note.localizedCaseInsensitiveContains(query)
                 || categoryName(for: row, category: categories[row.categoryId]).localizedCaseInsensitiveContains(query)
@@ -62,8 +76,8 @@ struct LedgerView: View {
             List {
                 Group {
                     statement(rows).padding(.top, 4).padding(.bottom, 12)
-                    LedgerChart(expenses: expenses, slices: slices, month: month, filterID: $filterID,
-                                showsTrend: $showsTrend)
+                    LedgerChart(rows: rows, slices: slices, interval: interval, filterID: $filterID,
+                                mode: $chartMode, selectedDay: $selectedDay, onBackfillDate: onBackfillDate, privacy: privacy)
                         .padding(.bottom, 12)
                     searchBar.padding(.bottom, 12)
                     ForEach(days) { day in
@@ -73,8 +87,8 @@ struct LedgerView: View {
                         }
                     }
                     if days.isEmpty {
-                        ContentUnavailableView(search.isEmpty && filterID == nil ? "这个月还没开账" : "没找到这笔账",
-                                               systemImage: "list.bullet.rectangle")
+                        let emptyTitle = search.isEmpty && filterID == nil ? "这个月还没开账" : "没找到这笔账"
+                        ContentUnavailableView(selectedDay == nil ? emptyTitle : "这天没有流水", systemImage: "list.bullet.rectangle")
                     }
                     Color.clear.frame(height: 28).accessibilityHidden(true)
                 }
@@ -102,6 +116,16 @@ struct LedgerView: View {
             }
             .onChange(of: slices.map(\.id)) { _, ids in
                 if let filterID, !ids.contains(filterID) { self.filterID = nil }
+            }
+            .onChange(of: chartMode) { _, mode in
+                if mode == .calendar { filterID = nil } else { selectedDay = nil }
+            }
+            .onChange(of: selectedDay) { _, day in
+                if day != nil { search = "" }
+            }
+            .onChange(of: sync.config.cycleStartDay) { _, _ in
+                selectedDay = nil
+                filterID = nil
             }
             .safeAreaInset(edge: .bottom) {
                 if !deletions.isEmpty {
@@ -144,17 +168,18 @@ struct LedgerView: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 4) {
                     monthButton(-1)
-                    Text(month.formatted(.dateTime.year().month().locale(Locale(identifier: "zh_CN"))))
+                    Text(BillingCycle.title(for: interval, startDay: sync.config.cycleStartDay))
                         .font(.subheadline.bold().monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
                     monthButton(1)
                     Spacer(minLength: 2)
                     Text(statusText).font(.caption2.bold()).lineLimit(1)
                         .buckMeHeroCapsule()
+                    AmountVisibilityButton(privacy: privacy)
                 }
                 HStack(spacing: 6) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("本月支出").font(.caption.weight(.semibold))
-                        Text(CurrencyFormat.groupedYuan(expense))
+                        Text(privacy.mask(CurrencyFormat.groupedYuan(expense)))
                             .font(.system(size: 40, weight: .heavy, design: .rounded).monospacedDigit())
                             .lineLimit(1).minimumScaleFactor(0.45)
                     }
@@ -170,7 +195,7 @@ struct LedgerView: View {
                 }
                 .padding(9).background(.black.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
                 HStack(spacing: 8) {
-                    Text("月预算 \(CurrencyFormat.shortYuan(budget))").font(.caption2.weight(.medium))
+                    Text("月预算 \(privacy.mask(CurrencyFormat.shortYuan(budget)))").font(.caption2.weight(.medium))
                     BuckMeHeroMeter(value: Double(expense) / Double(max(1, budget)),
                                     color: risk.mood == .hopeful ? .white : Color(hex: "#FFE2A1"))
                 }
@@ -180,9 +205,9 @@ struct LedgerView: View {
 
     private func monthButton(_ delta: Int) -> some View {
         Button {
-            let start = Calendar.current.dateInterval(of: .month, for: month)?.start ?? month
-            month = Calendar.current.date(byAdding: .month, value: delta, to: start) ?? start
+            month = BillingCycle.shift(month, byCycles: delta, startDay: sync.config.cycleStartDay)
             filterID = nil
+            selectedDay = nil
         } label: {
             Image(systemName: delta < 0 ? "chevron.left" : "chevron.right")
                 .font(.caption.bold()).frame(width: 30, height: 30)
@@ -194,7 +219,7 @@ struct LedgerView: View {
     private func totalCell(_ label: String, cents: Int64) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(label).font(.caption2).foregroundStyle(.white.opacity(0.85))
-            Text(CurrencyFormat.groupedYuan(cents)).font(.subheadline.bold().monospacedDigit())
+            Text(privacy.mask(CurrencyFormat.groupedYuan(cents))).font(.subheadline.bold().monospacedDigit())
                 .lineLimit(1).minimumScaleFactor(0.6)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -222,7 +247,7 @@ struct LedgerView: View {
         return HStack {
             Text("\(date) \(weekday)").font(.subheadline.bold()).foregroundStyle(BuckMeTheme.ink)
             Spacer()
-            LedgerBadge("支 \(CurrencyFormat.groupedYuan(LedgerBook.total(.expense, in: day.rows)))")
+            LedgerBadge("支 \(privacy.mask(CurrencyFormat.groupedYuan(LedgerBook.total(.expense, in: day.rows))))")
         }
         .padding(.horizontal, 13).padding(.vertical, 10)
         .background(BuckMeTheme.card, in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
@@ -263,6 +288,7 @@ struct LedgerView: View {
                 HStack(spacing: 3) {
                     if row.amountCents >= 100_000 { LedgerBadge("大出血") }
                     if row.typeRaw == BuckMeTxType.vaultIn.rawValue { LedgerBadge("已锁金库") }
+                    if row.id.hasPrefix("rec-") { LedgerBadge("周期固定") }
                     switch row.sourceRaw {
                     case "shortcut_ocr": LedgerBadge("快捷指令")
                     case "apple_pay": LedgerBadge("钱包支付")
@@ -273,7 +299,7 @@ struct LedgerView: View {
                 }
             }
             Spacer(minLength: 3)
-            Text(CurrencyFormat.groupedYuan(outgoing ? -row.amountCents : row.amountCents, signed: true))
+            Text(privacy.mask(CurrencyFormat.groupedYuan(outgoing ? -row.amountCents : row.amountCents, signed: true)))
                 .font(.subheadline.weight(.semibold).monospacedDigit())
                 .foregroundStyle(outgoing ? BuckMeTheme.ink : BuckMeTheme.success)
                 .lineLimit(1).minimumScaleFactor(0.65)
@@ -330,33 +356,55 @@ private struct ExpenseSlice: Identifiable {
 
 @MainActor
 private struct LedgerChart: View {
-    let expenses: [BuckMeTransaction]
+    let rows: [BuckMeTransaction]
     let slices: [ExpenseSlice]
-    let month: Date
+    let interval: DateInterval
     @Binding var filterID: String?
-    @Binding var showsTrend: Bool
+    @Binding var mode: LedgerChartMode
+    @Binding var selectedDay: Date?
+    let onBackfillDate: (Date) -> Void
+    @ObservedObject var privacy: PrivacyManager
 
     private struct DayTotal: Identifiable {
         let id: Date
-        let cents: Int64
+        var cents: Int64 = 0
+        var income = false
+        var vault = false
+
+        var compactExpense: String {
+            if cents >= 100_000 { return String(format: "¥%.1fK", Double(cents) / 100_000) }
+            return String(format: "¥%.0f", Double(cents) / 100)
+        }
     }
 
     private func dailyTotals() -> [DayTotal] {
-        let byDay = Dictionary(grouping: expenses) { Calendar.current.startOfDay(for: $0.occurredAt) }
-        return byDay.map { DayTotal(id: $0.key, cents: LedgerBook.total(.expense, in: $0.value)) }
-            .sorted { $0.id < $1.id }
+        let calendar = Calendar.current
+        var byDay: [Date: DayTotal] = [:]
+        for row in rows {
+            let day = calendar.startOfDay(for: row.occurredAt)
+            switch BuckMeTxType(rawValue: row.typeRaw) {
+            case .expense: byDay[day, default: DayTotal(id: day)].cents += row.amountCents
+            case .income: byDay[day, default: DayTotal(id: day)].income = true
+            case .vaultIn, .vaultOut: byDay[day, default: DayTotal(id: day)].vault = true
+            case nil: break
+            }
+        }
+        return BillingCycle.days(in: interval, calendar: calendar).map { byDay[$0] ?? DayTotal(id: $0) }
     }
 
     var body: some View {
-        let total = LedgerBook.total(.expense, in: expenses)
+        let total = LedgerBook.total(.expense, in: rows)
         VStack(alignment: .leading, spacing: 12) {
-            Picker("支出图表", selection: $showsTrend) {
-                Text("分类占比").tag(false)
-                Text("每日趋势").tag(true)
+            Picker("支出图表", selection: $mode) {
+                Text("分类占比").tag(LedgerChartMode.breakdown)
+                Text("每日趋势").tag(LedgerChartMode.trend)
+                Text("日历").tag(LedgerChartMode.calendar)
             }
             .pickerStyle(.segmented)
-            if let focus = slices.first(where: { $0.id == filterID }) ?? slices.first {
-                if showsTrend { trend }
+            if mode == .calendar {
+                calendarGrid(dailyTotals())
+            } else if let focus = slices.first(where: { $0.id == filterID }) ?? slices.first {
+                if mode == .trend { trend }
                 else { donut(focus: focus, total: total) }
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
@@ -387,15 +435,16 @@ private struct LedgerChart: View {
                     .foregroundStyle(by: .value("分类", slice.id))
                     .opacity(filterID == nil || slice.id == filterID ? 1 : 0.45)
                     .accessibilityLabel(slice.name)
-                    .accessibilityValue(CurrencyFormat.groupedYuan(slice.cents))
+                    .accessibilityValue(privacy.mask(CurrencyFormat.groupedYuan(slice.cents)))
             }
             .chartForegroundStyleScale(domain: domain, range: colors)
             .chartLegend(.hidden)
+            .accessibilityHidden(privacy.hideAmounts)
             .frame(width: 124, height: 124)
             .overlay {
                 VStack(spacing: 2) {
                     Text(focus.name).font(.caption2.weight(.medium)).foregroundStyle(BuckMeTheme.muted)
-                    Text(focus.share(of: total)).font(.system(.title3, design: .rounded, weight: .bold))
+                    Text(privacy.mask(focus.share(of: total))).font(.system(.title3, design: .rounded, weight: .bold))
                 }
                 .frame(width: 76).lineLimit(1).minimumScaleFactor(0.65)
                 .allowsHitTesting(false).accessibilityHidden(true)
@@ -403,7 +452,7 @@ private struct LedgerChart: View {
             VStack(alignment: .leading, spacing: 6) {
                 Label(filterID == nil ? "最大支出分类" : "已选分类", systemImage: "chart.pie.fill")
                     .font(.caption.weight(.semibold)).foregroundStyle(BuckMeTheme.muted)
-                Text(CurrencyFormat.groupedYuan(focus.cents))
+                Text(privacy.mask(CurrencyFormat.groupedYuan(focus.cents)))
                     .font(.system(.title3, design: .rounded, weight: .bold).monospacedDigit())
                     .lineLimit(1).minimumScaleFactor(0.6)
                 Text("\(focus.name) · \(focus.count) 笔").font(.caption).foregroundStyle(BuckMeTheme.muted)
@@ -414,20 +463,79 @@ private struct LedgerChart: View {
     }
 
     private var trend: some View {
-        let interval = Calendar.current.dateInterval(of: .month, for: month)
-        let first = interval?.start ?? month
-        let last = interval?.end.addingTimeInterval(-1) ?? month
         return Chart(dailyTotals()) { day in
             BarMark(x: .value("日期", day.id, unit: .day), y: .value("支出（元）", Double(day.cents) / 100))
                 .foregroundStyle(BuckMeTheme.purple.gradient).cornerRadius(3)
-                .accessibilityValue(CurrencyFormat.groupedYuan(day.cents))
+                .accessibilityValue(privacy.mask(CurrencyFormat.groupedYuan(day.cents)))
         }
-        .chartXScale(domain: first...last)
+        .chartXScale(domain: interval.start...interval.end.addingTimeInterval(-1))
+        .chartYAxis(privacy.hideAmounts ? .hidden : .automatic)
         .chartXAxis {
             AxisMarks(values: .stride(by: .day, count: 7)) { _ in AxisValueLabel(format: .dateTime.day()) }
         }
         .frame(height: 124)
         .accessibilityLabel("每日支出趋势")
+        .accessibilityHidden(privacy.hideAmounts)
+    }
+
+    private func calendarGrid(_ days: [DayTotal]) -> some View {
+        let leading = (Calendar.current.component(.weekday, from: interval.start) + 5) % 7
+        return VStack(spacing: 8) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 7), spacing: 4) {
+                ForEach(["一", "二", "三", "四", "五", "六", "日"], id: \.self) { label in
+                    Text(label).font(.caption2.weight(.medium)).foregroundStyle(BuckMeTheme.muted)
+                }
+                ForEach(0..<leading, id: \.self) { _ in Color.clear.frame(height: 1) }
+                ForEach(days) { day in calendarCell(day) }
+            }
+            if let day = days.first(where: { $0.id == selectedDay }) {
+                Divider()
+                HStack(spacing: 8) {
+                    let summary = day.cents > 0 ? "支 \(privacy.mask(CurrencyFormat.groupedYuan(day.cents)))" : "暂无支出"
+                    Text("\(day.id.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))) · \(summary)")
+                        .font(.caption.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
+                    Spacer(minLength: 0)
+                    Button("清除") { selectDay(nil) }.foregroundStyle(BuckMeTheme.muted)
+                    Button { onBackfillDate(day.id) } label: {
+                        Text("补记这天").foregroundStyle(.white).padding(.horizontal, 10).padding(.vertical, 7)
+                            .background(BuckMeTheme.heroGradient, in: Capsule())
+                    }
+                }
+                .font(.caption.weight(.semibold)).buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func calendarCell(_ day: DayTotal) -> some View {
+        let date = Calendar.current.dateComponents([.month, .day], from: day.id)
+        let title = date.day == 1 && day.id != interval.start ? "\(date.month!)/1" : "\(date.day!)"
+        let selected = day.id == selectedDay
+        return Button { selectDay(selected ? nil : day.id) } label: {
+            VStack(spacing: 2) {
+                Text(title).font(.caption.weight(.semibold))
+                Text(day.cents > 0 ? privacy.mask(day.compactExpense) : " ")
+                    .font(.system(size: 9).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.65)
+                HStack(spacing: 2) {
+                    if day.income { Circle().fill(BuckMeTheme.success).frame(width: 4, height: 4) }
+                    if day.vault { Circle().fill(BuckMeTheme.purple).frame(width: 4, height: 4) }
+                }
+                .frame(height: 4)
+            }
+            .foregroundStyle(selected ? BuckMeTheme.purpleDark : BuckMeTheme.ink)
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .background(selected ? BuckMeTheme.keypadOperator : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(date.month!)月\(date.day!)日")
+        .accessibilityValue([day.cents > 0 ? "支出 \(privacy.mask(CurrencyFormat.groupedYuan(day.cents)))" : "",
+                             day.income ? "有收入" : "", day.vault ? "有金库操作" : ""].filter { !$0.isEmpty }.joined(separator: "，"))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func selectDay(_ day: Date?) {
+        selectedDay = day
+        HapticChoreographer.shared.play(.categoryDetent)
     }
 
     private func filterButton(_ title: String, id: String?, color: Color) -> some View {
@@ -459,6 +567,8 @@ private struct LedgerEditView: View {
     @State private var categoryID: String
     @State private var note: String
     @State private var errorMessage: String?
+    @ObservedObject private var privacy = PrivacyManager.shared
+    @FocusState private var editingAmount: Bool
 
     init(row: BuckMeTransaction, categories: [BuckMeCategory]) {
         self.row = row
@@ -476,6 +586,15 @@ private struct LedgerEditView: View {
                 Section {
                     LabeledContent("金额（元）") {
                         TextField("金额", text: $amount).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                            .focused($editingAmount)
+                            .opacity(privacy.hideAmounts && !editingAmount ? 0 : 1)
+                            .accessibilityHidden(privacy.hideAmounts && !editingAmount)
+                            .overlay(alignment: .trailing) {
+                                if privacy.hideAmounts && !editingAmount {
+                                    Button(privacy.mask(amount)) { editingAmount = true }
+                                        .buttonStyle(.plain).accessibilityLabel("编辑金额")
+                                }
+                            }
                     }
                     Picker("分类", selection: $categoryID) {
                         if !choices.contains(where: { $0.id == categoryID }) { Text("原分类").tag(categoryID) }

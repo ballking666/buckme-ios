@@ -35,6 +35,7 @@
     </dict>
     <key>NSLocalNetworkUsageDescription</key><string>连接你填写的局域网服务器，让手机和电脑共用一本账。</string>
     <key>NSMotionUsageDescription</key><string>轻轻转动手机，看看金库里的水面晃一晃。</string>
+    <key>NSFaceIDUsageDescription</key><string>解锁 buckme 查看账本。</string>
     <key>UILaunchScreen</key><dict/>
     <key>UIApplicationSceneManifest</key><dict>
         <key>UIApplicationSupportsMultipleScenes</key><false/>

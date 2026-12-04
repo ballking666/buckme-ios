@@ -7,15 +7,25 @@ struct RootTabView: View {
     @Binding var selectedTab: Int
     @Environment(\.modelContext) private var context
     @Environment(\.scenePhase) private var scenePhase
+    @State private var quickLogPresetDate: Date?
+    @State private var recurringNotice: String?
+    @ObservedObject private var lock = AppLockManager.shared
+
+    private var visibleNotice: String? {
+        scenePhase == .active && !lock.isLocked ? recurringNotice : nil
+    }
 
     init(selectedTab: Binding<Int>) { _selectedTab = selectedTab }
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            QuickLogView()
+            QuickLogView(quickLogPresetDate: $quickLogPresetDate)
                 .tabItem { Label("记一笔", systemImage: "plus.circle.fill") }
                 .tag(0)
-            LedgerView()
+            LedgerView { day in
+                quickLogPresetDate = day
+                selectedTab = 0
+            }
                 .tabItem { Label("账单", systemImage: "list.bullet.rectangle") }
                 .tag(1)
             VaultView()
@@ -23,6 +33,19 @@ struct RootTabView: View {
                 .tag(2)
         }
         .tint(BuckMeTheme.purple)
+        .overlay(alignment: .top) {
+            if let visibleNotice {
+                Text(visibleNotice).font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .foregroundStyle(BuckMeTheme.canvas).background(BuckMeTheme.ink, in: Capsule())
+                    .allowsHitTesting(false)
+            }
+        }
+        .task(id: visibleNotice) {
+            guard visibleNotice != nil else { return }
+            do { try await Task.sleep(for: .seconds(2.5)) } catch { return }
+            recurringNotice = nil
+        }
         .environment(\.locale, Locale(identifier: "zh_CN"))
         .onAppear { LedgerBook.appContainer = context.container }
         .onChange(of: selectedTab) { _, _ in
@@ -30,8 +53,14 @@ struct RootTabView: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             guard phase == .active else { return }
-            LedgerBook.refreshSnapshot(in: context)
-            Task { await LedgerBook.syncIfConfigured(in: context) }
+            let count = RecurringStore.shared.applyDue(in: context)
+            if count > 0 {
+                recurringNotice = "已自动记入 \(count) 笔固定账"
+                HapticChoreographer.shared.play(.expenseConfirm)
+            } else {
+                LedgerBook.refreshSnapshot(in: context)
+                Task { await LedgerBook.syncIfConfigured(in: context) }
+            }
         }
     }
 }
@@ -40,11 +69,9 @@ struct RootTabView: View {
 enum LedgerBook {
     static weak var appContainer: ModelContainer?
 
-    static func monthRows(_ rows: [BuckMeTransaction], containing date: Date) -> [BuckMeTransaction] {
-        let calendar = Calendar.current
-        return rows.filter {
-            $0.deletedAt == nil && calendar.isDate($0.occurredAt, equalTo: date, toGranularity: .month)
-        }
+    static func monthRows(_ rows: [BuckMeTransaction], containing date: Date, startDay: Int? = nil) -> [BuckMeTransaction] {
+        let cycle = BillingCycle.interval(containing: date, startDay: startDay ?? SyncManager.shared.config.cycleStartDay)
+        return rows.filter { $0.deletedAt == nil && BillingCycle.contains($0.occurredAt, in: cycle) }
     }
 
     static func total(_ type: BuckMeTxType, in rows: [BuckMeTransaction]) -> Int64 {
@@ -89,19 +116,7 @@ enum LedgerBook {
 
     static func refreshSnapshot(in context: ModelContext) {
         guard let rows = try? context.fetch(FetchDescriptor<BuckMeTransaction>()) else { return }
-        let now = Date()
-        let month = monthRows(rows, containing: now)
-        let today = month.filter { Calendar.current.isDate($0.occurredAt, inSameDayAs: now) }
-        let spent = total(.expense, in: month)
-        let cfg = SyncManager.shared.config
-        let budget = cfg.monthlyBudgetCents
-        let profile = BuckMeLedgerService.riskProfile(monthExpenseCents: spent, budgetCents: budget)
-        // 写入共享快照时，服务会一并通知 WidgetCenter 刷新时间线。
-        BuckMeLedgerService.writeWidgetSnapshot(
-            todayExpenseCents: total(.expense, in: today), monthExpenseCents: spent,
-            budgetCents: budget, macFundCents: vaultBalance(in: rows),
-            vaultGoalCents: cfg.vaultGoalCents, vaultGoalName: cfg.vaultGoalName, mood: profile.mood
-        )
+        SyncManager.shared.refreshWidget(transactions: rows)
     }
 
     static func syncIfConfigured(in context: ModelContext) async {

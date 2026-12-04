@@ -7,6 +7,7 @@ struct BuckMeWidgetSnapshot: Codable {
     var macFundCents: Int64
     var vaultGoalCents: Int64 = 2_500_000
     var vaultGoalName: String = "储备金库"
+    var cycleStartDay: Int = 1
     var moodRaw: String
     var updatedAt: Date
 
@@ -20,7 +21,7 @@ struct BuckMeWidgetSnapshot: Codable {
 
     init(todayExpenseCents: Int64, monthExpenseCents: Int64, budgetCents: Int64,
          macFundCents: Int64, vaultGoalCents: Int64 = 2_500_000, vaultGoalName: String = "储备金库",
-         moodRaw: String, updatedAt: Date) {
+         cycleStartDay: Int = 1, moodRaw: String, updatedAt: Date) {
         self.todayExpenseCents = todayExpenseCents
         self.monthExpenseCents = monthExpenseCents
         self.budgetCents = budgetCents
@@ -28,13 +29,14 @@ struct BuckMeWidgetSnapshot: Codable {
         self.vaultGoalCents = max(10_000, vaultGoalCents)
         let trimmed = vaultGoalName.trimmingCharacters(in: .whitespacesAndNewlines)
         self.vaultGoalName = trimmed.isEmpty ? "储备金库" : trimmed
+        self.cycleStartDay = BillingCycle.clampedStartDay(cycleStartDay)
         self.moodRaw = moodRaw
         self.updatedAt = updatedAt
     }
 
     enum CodingKeys: String, CodingKey {
         case todayExpenseCents, monthExpenseCents, budgetCents, macFundCents
-        case vaultGoalCents, vaultGoalName, moodRaw, updatedAt
+        case vaultGoalCents, vaultGoalName, cycleStartDay, moodRaw, updatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -47,8 +49,14 @@ struct BuckMeWidgetSnapshot: Codable {
         let decodedName = (try? c.decodeIfPresent(String.self, forKey: .vaultGoalName)) ?? "储备金库"
         let trimmed = decodedName.trimmingCharacters(in: .whitespacesAndNewlines)
         vaultGoalName = trimmed.isEmpty ? "储备金库" : trimmed
+        cycleStartDay = BillingCycle.clampedStartDay(try c.decodeIfPresent(Int.self, forKey: .cycleStartDay) ?? 1)
         moodRaw = try c.decode(String.self, forKey: .moodRaw)
         updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+    }
+
+    func monthExpense(on date: Date) -> Int64 {
+        let cycle = BillingCycle.interval(containing: date, startDay: cycleStartDay)
+        return BillingCycle.contains(updatedAt, in: cycle) ? monthExpenseCents : 0
     }
 
     func saveShared() {

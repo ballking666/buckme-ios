@@ -10,6 +10,9 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var haptics = HapticChoreographer.shared
     @ObservedObject private var sync = SyncManager.shared
+    @ObservedObject private var privacy = PrivacyManager.shared
+    @ObservedObject private var lock = AppLockManager.shared
+    @State private var settingLock = false
     @State private var budget = ""
     @State private var address = ""
     @State private var token = ""
@@ -32,6 +35,21 @@ struct SettingsView: View {
                     enginePanel.padding(.vertical, 4).background(BuckMeTheme.canvas)
                 }
                 budgetCard
+                controlCard("隐私与安全", symbol: "lock.shield") {
+                    Toggle("启动时隐藏金额", isOn: $privacy.hideOnLaunch)
+                    Divider()
+                    Toggle("Face ID 锁定", isOn: Binding(get: { lock.lockEnabled }, set: { enabled in
+                        settingLock = true
+                        Task {
+                            _ = await lock.setLockEnabled(enabled)
+                            settingLock = false
+                        }
+                    }))
+                    .disabled(settingLock)
+                    if let message = lock.authError, !lock.lockEnabled {
+                        Text(message).font(.caption).foregroundStyle(BuckMeTheme.muted)
+                    }
+                }
                 syncSection
                 controlCard("数据备份", symbol: "externaldrive.fill") {
                     ShareLink(item: backup(.csv), preview: SharePreview("buckme 账单.csv")) {
@@ -180,7 +198,7 @@ struct SettingsView: View {
     }
 
     private var budgetCard: some View {
-        controlCard("月度软预算", symbol: "yensign.circle") {
+        controlCard("预算与周期", symbol: "yensign.circle") {
             LabeledContent("预算（元）") {
                 TextField("3000.00", text: $budget).keyboardType(.decimalPad)
                     .multilineTextAlignment(.trailing).accessibilityLabel("每月预算金额")
@@ -194,6 +212,26 @@ struct SettingsView: View {
             }
             .disabled(LedgerAmount.cents(budget, allowZero: true) == nil
                       || LedgerAmount.cents(budget, allowZero: true) == sync.config.monthlyBudgetCents)
+            Divider()
+            HStack {
+                Text("账单起始日")
+                Spacer()
+                Picker("账单起始日", selection: Binding(get: { sync.config.cycleStartDay }, set: { sync.saveCycleStartDay($0) })) {
+                    ForEach(1...28, id: \.self) { day in
+                        Text(day == 1 ? "每月 1 日（自然月）" : "每月 \(day) 日").tag(day)
+                    }
+                }
+                .labelsHidden().pickerStyle(.menu)
+            }
+            Divider()
+            NavigationLink { RecurringRulesView() } label: {
+                HStack {
+                    Label("周期固定账", systemImage: "repeat")
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption)
+                }
+                .contentShape(Rectangle())
+            }
             Divider()
             NavigationLink { CategoryManagerView() } label: {
                 HStack {

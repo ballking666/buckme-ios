@@ -4,10 +4,12 @@ import SwiftUI
 
 @MainActor
 struct QuickLogView: View {
+    @Binding var quickLogPresetDate: Date?
     @Environment(\.modelContext) private var context
     @Query(sort: \BuckMeCategory.sortOrder) private var categories: [BuckMeCategory]
     @Query private var transactions: [BuckMeTransaction]
     @ObservedObject private var sync = SyncManager.shared
+    @ObservedObject private var privacy = PrivacyManager.shared
     @State private var type = BuckMeTxType.expense
     @State private var categoryID: String?
     @State private var engine = CalculatorEngine()
@@ -20,6 +22,8 @@ struct QuickLogView: View {
     @FocusState private var editingNote: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let keySymbols = ["⌫": "delete.left", "+": "plus", "-": "minus", "=": "equal"]
+
+    init(quickLogPresetDate: Binding<Date?>) { _quickLogPresetDate = quickLogPresetDate }
 
     private struct Notice: Identifiable {
         let id = UUID()
@@ -45,7 +49,8 @@ struct QuickLogView: View {
     private var date: Date { customDate ?? .now }
 
     private var projectedSpend: Int64 {
-        guard type == .expense, Calendar.current.isDate(date, equalTo: .now, toGranularity: .month) else { return spent }
+        let cycle = BillingCycle.interval(containing: .now, startDay: sync.config.cycleStartDay)
+        guard type == .expense, BillingCycle.contains(date, in: cycle) else { return spent }
         let (sum, overflow) = spent.addingReportingOverflow(max(0, engine.currentCents))
         return overflow ? .max : sum
     }
@@ -116,6 +121,13 @@ struct QuickLogView: View {
                 }
                 .presentationDetents([.medium, .large])
             }
+        }
+        .onChange(of: quickLogPresetDate, initial: true) { _, day in
+            guard let day else { return }
+            customDate = day
+            quickLogPresetDate = nil
+            let title = day.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
+            withAnimation { notice = Notice(text: "已切换至 \(title)") }
         }
         .onOpenURL { url in
             guard url.scheme?.lowercased() == "buckme", url.host?.lowercased() == "quick-add" else { return }
@@ -196,16 +208,16 @@ struct QuickLogView: View {
                     Spacer(minLength: 2)
                     BuckMeMascotView(mood: risk.mood, size: 56).accessibilityHidden(true)
                 }
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack {
-                        Text("本月 \(CurrencyFormat.shortYuan(projected)) / \(CurrencyFormat.shortYuan(budget))")
+                HStack(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("本月 \(privacy.mask(CurrencyFormat.shortYuan(projected))) / \(privacy.mask(CurrencyFormat.shortYuan(budget)))")
                             .font(.caption.weight(.semibold).monospacedDigit())
-                            .accessibilityLabel("本月预计支出 \(CurrencyFormat.groupedYuan(projected))，预算 \(CurrencyFormat.groupedYuan(budget))")
-                        Spacer(minLength: 0)
+                            .accessibilityLabel("本月预计支出 \(privacy.mask(CurrencyFormat.groupedYuan(projected)))，预算 \(privacy.mask(CurrencyFormat.groupedYuan(budget)))")
+                        BuckMeHeroMeter(value: Double(projected) / Double(max(1, budget)),
+                                        color: risk.mood == .hopeful ? .white : Color(hex: "#FFE2A1"))
+                        Text(risk.title).font(.caption2.weight(.medium))
                     }
-                    BuckMeHeroMeter(value: Double(projected) / Double(max(1, budget)),
-                                    color: risk.mood == .hopeful ? .white : Color(hex: "#FFE2A1"))
-                    Text(risk.title).font(.caption2.weight(.medium))
+                    AmountVisibilityButton(privacy: privacy)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 7)
                 .background(.black.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
@@ -381,6 +393,21 @@ struct QuickLogView: View {
             note = ""
             customDate = nil
         }
+    }
+}
+
+@MainActor
+struct AmountVisibilityButton: View {
+    @ObservedObject var privacy: PrivacyManager
+
+    var body: some View {
+        Button(action: privacy.toggle) {
+            Image(systemName: privacy.hideAmounts ? "eye.slash" : "eye")
+                .font(.caption.weight(.semibold))
+                .frame(width: 30, height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(privacy.hideAmounts ? "显示金额" : "隐藏金额")
     }
 }
 

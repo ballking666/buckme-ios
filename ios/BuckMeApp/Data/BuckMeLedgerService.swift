@@ -7,10 +7,11 @@ struct BuckMeStoreStats {
     var monthExpenseCents: Int64 = 0
     var macFundCents: Int64 = 0
 
-    init(transactions: [BuckMeTransaction], remoteBaseCents: Int64?, now: Date = .now) {
+    init(transactions: [BuckMeTransaction], remoteBaseCents: Int64?, now: Date = .now, cycleStartDay: Int = 1) {
         let calendar = Calendar.current
+        let cycle = BillingCycle.interval(containing: now, startDay: cycleStartDay, calendar: calendar)
         for row in transactions where row.typeRaw == "expense" && row.deletedAt == nil {
-            if calendar.isDate(row.occurredAt, equalTo: now, toGranularity: .month) {
+            if BillingCycle.contains(row.occurredAt, in: cycle) {
                 monthExpenseCents += row.amountCents
                 if calendar.isDate(row.occurredAt, inSameDayAs: now) { todayExpenseCents += row.amountCents }
             }
@@ -332,11 +333,11 @@ enum BuckMeLedgerService {
 
     static func writeWidgetSnapshot(todayExpenseCents: Int64, monthExpenseCents: Int64, budgetCents: Int64,
                                     macFundCents: Int64, vaultGoalCents: Int64 = 2_500_000,
-                                    vaultGoalName: String = "储备金库", mood: BuckMeMood) {
+                                    vaultGoalName: String = "储备金库", cycleStartDay: Int = 1, mood: BuckMeMood) {
         BuckMeWidgetSnapshot(todayExpenseCents: todayExpenseCents, monthExpenseCents: monthExpenseCents,
                              budgetCents: budgetCents, macFundCents: macFundCents,
                              vaultGoalCents: vaultGoalCents, vaultGoalName: vaultGoalName,
-                             moodRaw: mood.rawValue, updatedAt: .now).saveShared()
+                             cycleStartDay: cycleStartDay, moodRaw: mood.rawValue, updatedAt: .now).saveShared()
         WidgetCenter.shared.reloadAllTimelines()
     }
 }

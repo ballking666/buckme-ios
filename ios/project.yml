@@ -37,6 +37,7 @@ targets:
       - sdk: WidgetKit.framework
       - sdk: Charts.framework
       - sdk: Security.framework
+      - sdk: LocalAuthentication.framework
     scheme:
       testTargets:
         - BuckMeTests
@@ -51,6 +52,7 @@ targets:
       - BuckMeApp/Design/BuckMeDesign.swift
       - BuckMeApp/Design/BuckMeMascotView.swift
       - BuckMeApp/Data/BuckMeWidgetSnapshot.swift
+      - BuckMeApp/Data/BuckMeCycle.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ballking666.buckme.widget
