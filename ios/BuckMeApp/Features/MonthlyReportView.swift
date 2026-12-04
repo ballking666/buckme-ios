@@ -45,6 +45,7 @@ struct MonthlyReportData {
         min(1, max(0, Double(max(0, vaultBalanceCents)) / Double(max(10_000, vaultGoalCents))))
     }
 
+    @MainActor
     static func build(month: Date, monthRows: [BuckMeTransaction], allTransactions: [BuckMeTransaction],
                       categories: [BuckMeCategory], config: SyncConfig) -> MonthlyReportData {
         let cal = Calendar.current
