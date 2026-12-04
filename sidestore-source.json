@@ -8,25 +8,26 @@
       "bundleIdentifier": "com.ballking666.buckme",
       "developerName": "buckme",
       "localizedDescription": "零广告原生私人记账本。支持满血触感音效、亮暗双模、自定义储备金库、月度战报图、操作按钮 1 秒记账与双端同步。",
-      "iconURL": "https://raw.githubusercontent.com/ballking666/buckme-ios/a2eedd5cd0d12f34a87669e6a47ed89d1f69f046/ios/BuckMeApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "iconURL": "https://raw.githubusercontent.com/ballking666/buckme-ios/9f0c8fae39ef5fa6aa1d4aba7257fe275ba4f968/ios/BuckMeApp/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
       "tintColor": "6228BA",
       "appPermissions": {
         "entitlements": [
           "com.apple.security.application-groups"
         ],
         "privacy": {
+          "NSFaceIDUsageDescription": "解锁 buckme 查看账本。",
           "NSLocalNetworkUsageDescription": "连接你填写的局域网服务器，让手机和电脑共用一本账。",
           "NSMotionUsageDescription": "轻轻转动手机，看看金库里的水面晃一晃。"
         }
       },
       "versions": [
         {
-          "version": "1.0.7",
-          "buildVersion": "7",
-          "date": "2026-12-04T06:14:19Z",
-          "downloadURL": "https://github.com/ballking666/buckme-ios/releases/download/v1.0.7/BuckMe.ipa",
-          "size": 1296313,
-          "sha256": "20d9c3536dbdc76761ad5d75c18e69425a84b3252e8fc3cafebcb5d7692dc275",
+          "version": "1.0.8",
+          "buildVersion": "8",
+          "date": "2026-12-04T07:07:54Z",
+          "downloadURL": "https://github.com/ballking666/buckme-ios/releases/download/v1.0.8/BuckMe.ipa",
+          "size": 1468301,
+          "sha256": "cd7dbcfbeea2b7f2820f0e54f8092b9f082de256c5faf35d6495de32018d4494",
           "minOSVersion": "17.0"
         }
       ]
