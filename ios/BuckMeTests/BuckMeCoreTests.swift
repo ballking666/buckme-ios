@@ -242,6 +242,102 @@ final class BuckMeCoreTests: XCTestCase {
         XCTAssertNil(GeminiClassifier.parseResponse(data: Data(#"{"candidates":[]}"#.utf8), allowedCategories: []))
     }
 
+    func testVisionRequestContainsJPEGAndUsesSelectedModelAndHeader() throws {
+        let jpeg = Data([0xff, 0xd8, 0xff, 0xd9])
+        let key = "synthetic-vision-key"
+        let request = try GeminiClassifier.buildVisionRequest(apiKey: " \(key) ", model: .flashLite, jpegData: jpeg,
+                                                              categories: [("fixture_food", "示例分类", "expense")])
+        let url = try XCTUnwrap(request.url)
+        XCTAssertEqual(url.path, "/v1beta/models/gemini-3.5-flash-lite:generateContent")
+        XCTAssertNil(url.query)
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), key)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        XCTAssertEqual(request.timeoutInterval, 18)
+        let data = try XCTUnwrap(request.httpBody)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(key))
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let instruction = try XCTUnwrap(body["systemInstruction"] as? [String: [[String: String]]])
+        XCTAssertTrue(try XCTUnwrap(instruction["parts"]?.first?["text"]).contains("fixture_food"))
+        let contents = try XCTUnwrap(body["contents"] as? [[String: Any]])
+        XCTAssertEqual(contents.count, 1)
+        let content = try XCTUnwrap(contents.first)
+        XCTAssertEqual(content["role"] as? String, "user")
+        let parts = try XCTUnwrap(content["parts"] as? [[String: Any]])
+        XCTAssertEqual(parts.count, 2)
+        XCTAssertEqual(parts.first?["text"] as? String, "请识别这张付款/收款/账单截图中的所有有效交易记录。")
+        XCTAssertEqual(parts.last?["inlineData"] as? [String: String],
+                       ["mimeType": "image/jpeg", "data": jpeg.base64EncodedString()])
+        let config = try XCTUnwrap(body["generationConfig"] as? [String: Any])
+        XCTAssertEqual(config["responseMimeType"] as? String, "application/json")
+        XCTAssertEqual(config["temperature"] as? Double, 0.1)
+        XCTAssertEqual(config["maxOutputTokens"] as? Int, 2048)
+        let alternate = try GeminiClassifier.buildVisionRequest(apiKey: key, model: .flash, jpegData: jpeg,
+                                                                categories: [], timeout: 7)
+        XCTAssertEqual(alternate.url?.lastPathComponent, "\(GeminiModel.flash.rawValue):generateContent")
+        XCTAssertEqual(alternate.timeoutInterval, 7)
+        XCTAssertThrowsError(try GeminiClassifier.buildVisionRequest(apiKey: " ", model: .flashLite,
+                                                                     jpegData: jpeg, categories: []))
+    }
+
+    private func visionItems(_ text: String, thought: String? = nil,
+                             allowed: [(id: String, kind: String)] = [("food", "expense"), ("pay", "income"),
+                                                                     ("other_expense", "expense"), ("other_income", "income")])
+        throws -> [GeminiVisionItem] {
+        var parts: [[String: Any]] = []
+        if let thought { parts.append(["thought": true, "text": thought]) }
+        parts.append(["text": text])
+        let data = try JSONSerialization.data(withJSONObject: ["candidates": [["content": ["parts": parts]]]])
+        return GeminiClassifier.parseVisionResponse(data: data, allowedCategories: allowed)
+    }
+
+    func testVisionAcceptsSingleReceiptWrappedBillAndFencedArrayAndIgnoresThought() throws {
+        let merchant = String(repeating: "店", count: 43)
+        let row = #"{"type":"expense","amount_cents":1250,"category_id":"food","merchant":" \#(merchant) ","occurred_date":"2040-02-29"}"#
+        let expected = GeminiVisionItem(type: .expense, amountCents: 1250, categoryId: "food",
+                                        merchant: String(merchant.prefix(40)), occurredDate: "2040-02-29")
+        for payload in [row, "{\"items\":[\(row)]}", " ```json\n[\(row)]\n``` "] {
+            XCTAssertEqual(try visionItems(payload, thought: "{\"items\":[]}"), [expected])
+        }
+        XCTAssertEqual(expected.id, "expense|1250|food|\(expected.merchant)|2040-02-29")
+        XCTAssertTrue(try visionItems("", thought: row).isEmpty)
+    }
+
+    func testVisionKeepsValidBillRowsAndUsesOnlySameDirectionFallbacks() throws {
+        let bill = """
+        [
+          {"type":"expense","amount_cents":1,"category_id":"pay","merchant":"示例甲","occurred_date":"2040-2-9"},
+          {"type":"income","amount_cents":99999999,"category_id":"missing","merchant":"示例乙","occurred_date":"2040-02-30"},
+          {"type":"income","amount_cents":250,"category_id":"pay","merchant":"示例丙"},
+          {"type":"expense","amount_cents":500,"category_id":"food","merchant":"","occurred_date":null},
+          {"type":"income","amount_cents":800,"category_id":"pay","merchant":"","occurred_date":42}
+        ]
+        """
+        let expected = [
+            GeminiVisionItem(type: .expense, amountCents: 1, categoryId: "other_expense", merchant: "示例甲"),
+            GeminiVisionItem(type: .income, amountCents: 99_999_999, categoryId: "other_income", merchant: "示例乙"),
+            GeminiVisionItem(type: .income, amountCents: 250, categoryId: "pay", merchant: "示例丙"),
+            GeminiVisionItem(type: .expense, amountCents: 500, categoryId: "food", merchant: ""),
+            GeminiVisionItem(type: .income, amountCents: 800, categoryId: "pay", merchant: "")
+        ]
+        XCTAssertEqual(try visionItems(bill), expected)
+        XCTAssertEqual(try visionItems(bill, allowed: [("pay", "income"), ("food", "expense"), ("other_income", "expense")]),
+                       Array(expected.suffix(3)))
+    }
+
+    func testVisionRejectsMalformedRowsAndCapsTheFirstTwentyValidAmounts() throws {
+        func row(_ amount: String, _ type: String = "expense") -> String {
+            #"{"type":"\#(type)","amount_cents":\#(amount),"category_id":"food","merchant":""}"#
+        }
+        var rows = ["null", "{}", row("1", "vault_in"), row("1", "unknown")]
+        rows += ["0", "-1", "100000000", "1.5", "true", "\"100\"", "null"].map { row($0) }
+        rows += (1...22).map { row(String($0)) }
+        let bill = "{\"items\":[\(rows.joined(separator: ","))]}"
+        XCTAssertEqual(try visionItems(bill).map(\.amountCents), (1...20).map { Int64($0) })
+        XCTAssertTrue(try visionItems("invalid").isEmpty)
+        XCTAssertTrue(GeminiClassifier.parseVisionResponse(data: Data("{}".utf8), allowedCategories: []).isEmpty)
+    }
+
     func testEditableAmountsRejectFractionsOfACentAndKeepZeroBudget() {
         XCTAssertEqual(LedgerAmount.cents(".09"), 9)
         XCTAssertEqual(LedgerAmount.cents(" 3000.50 "), 300_050)
@@ -522,6 +618,169 @@ final class BuckMeCoreTests: XCTestCase {
     private func rule(_ cadence: RecurringCadence, from start: Date) -> RecurringRule {
         RecurringRule(id: "rent0001", title: "房租", typeRaw: "expense", amountCents: 5400,
                       categoryId: "daily", cadence: cadence, startDate: start)
+    }
+
+    func testSafeToSpendCountsTodayAndDividesRemainingWholeCents() {
+        let pace = BuckMeLedgerService.safeToSpend(monthExpenseCents: 8_999, budgetCents: 30_000,
+                                                  now: date(2040, 4, 10, hour: 18), calendar: utc)
+        XCTAssertEqual(pace.totalDaysInCycle, 30)
+        XCTAssertEqual(pace.daysElapsed, 10)
+        XCTAssertEqual(pace.daysRemaining, 21)
+        XCTAssertEqual(pace.remainingBudgetCents, 21_001)
+        XCTAssertEqual(pace.dailySafeCents, 1_000)
+        XCTAssertEqual(pace.timeProgress, 1.0 / 3.0, accuracy: 0.000001)
+        XCTAssertEqual(pace.budgetProgress, 8_999.0 / 30_000.0, accuracy: 0.000001)
+        XCTAssertEqual(pace.pacingLabel, "节奏稳健")
+        XCTAssertFalse(pace.isAheadOfPace)
+    }
+
+    func testSafeToSpendCustomCycleIncludesLeapDayAndResetsOnTheFifteenth() {
+        func pace(_ month: Int, _ day: Int) -> SafeToSpendSummary {
+            BuckMeLedgerService.safeToSpend(monthExpenseCents: 1_000, budgetCents: 29_000,
+                                            now: date(2040, month, day), cycleStartDay: 15, calendar: utc)
+        }
+        let middle = pace(3, 1)
+        XCTAssertEqual(middle.totalDaysInCycle, 29)
+        XCTAssertEqual(middle.daysElapsed, 16)
+        XCTAssertEqual(middle.daysRemaining, 14)
+        XCTAssertEqual(middle.dailySafeCents, 2_000)
+        XCTAssertEqual(pace(3, 14).daysRemaining, 1)
+        XCTAssertEqual(pace(3, 14).timeProgress, 1)
+        XCTAssertEqual(pace(3, 15).daysElapsed, 1)
+        XCTAssertEqual(pace(3, 15).daysRemaining, 31)
+    }
+
+    func testSafeToSpendDistinguishesFastPaceOverBudgetAndUnsetBudget() {
+        func pace(_ spent: Int64, budget: Int64 = 10_000) -> SafeToSpendSummary {
+            BuckMeLedgerService.safeToSpend(monthExpenseCents: spent, budgetCents: budget,
+                                            now: date(2040, 4, 15), calendar: utc)
+        }
+        XCTAssertFalse(pace(6_200).isAheadOfPace) // Exactly 12 percentage points ahead.
+        let fast = pace(6_201)
+        XCTAssertTrue(fast.isAheadOfPace)
+        XCTAssertEqual(fast.pacingLabel, "花销偏快")
+        let over = pace(10_001)
+        XCTAssertEqual(over.remainingBudgetCents, -1)
+        XCTAssertEqual(over.dailySafeCents, 0)
+        XCTAssertTrue(over.isAheadOfPace)
+        XCTAssertEqual(over.pacingLabel, "已超预算")
+        for budget: Int64 in [0, -1] {
+            let unset = pace(1_000, budget: budget)
+            XCTAssertEqual(unset.remainingBudgetCents, 0)
+            XCTAssertEqual(unset.dailySafeCents, 0)
+            XCTAssertEqual(unset.budgetProgress, 0)
+            XCTAssertEqual(unset.daysRemaining, 16)
+            XCTAssertEqual(unset.pacingLabel, "未设预算")
+            XCTAssertFalse(unset.isAheadOfPace)
+        }
+    }
+
+    @MainActor
+    func testFrequentTemplatesRankByCountThenRecencyAndKeepDirectionsSeparate() {
+        let food = BuckMeCategory(id: "food", name: "示例餐饮", icon: "fork.knife", kindRaw: "expense", colorHex: "#778899")
+        let ride = BuckMeCategory(id: "ride", name: "示例交通", icon: "tram", kindRaw: "expense")
+        let pay = BuckMeCategory(id: "pay", name: "示例收入", icon: "banknote", kindRaw: "income")
+        let archived = BuckMeCategory(id: "old", name: "旧分类", icon: "archivebox", kindRaw: "expense", isArchived: true)
+        let categories = [food, ride, pay, archived]
+        let now = date(2040, 4, 25)
+        func entry(_ id: String, _ note: String, _ day: Int, cents: Int64 = 100, type: BuckMeTxType = .expense) -> BuckMeTransaction {
+            BuckMeTransaction(typeRaw: type.rawValue, amountCents: cents, categoryId: id,
+                              note: note, occurredAt: date(2040, 4, day))
+        }
+        let deleted = entry("food", "Tea", 24)
+        deleted.deletedAt = now
+        let rows = [entry("ride", "Tea", 20), entry("food", "tea", 11), entry("food", " TEA\n", 12),
+                    entry("food", " Tea ", 13, cents: 375), entry("ride", "Tea", 19), entry("food", "Lunch", 12),
+                    entry("food", "Lunch", 18), entry("food", " \n", 23), entry("food", "Snack", 17),
+                    entry("old", "已归档", 24), entry("pay", "方向不符", 24), entry("unknown", "缺少分类", 24),
+                    entry("pay", "示例收入", 24, type: .income), entry("food", "Tea", 26), deleted]
+        let templates = BuckMeLedgerService.frequentTemplates(from: rows, categories: categories, type: .expense, now: now)
+        XCTAssertEqual(templates.map(\.categoryId), ["food", "ride", "food", "food"])
+        XCTAssertEqual(templates.map(\.note), ["Tea", "Tea", "Lunch", ""])
+        XCTAssertEqual(templates.map(\.count), [3, 2, 2, 1])
+        XCTAssertEqual(Set(templates.map(\.id)).count, 4)
+        XCTAssertEqual(templates.first?.typicalCents, 375)
+        XCTAssertEqual(templates.first?.categoryName, food.name)
+        XCTAssertEqual(templates.first?.icon, food.icon)
+        XCTAssertEqual(templates.first?.colorHex, food.colorHex)
+        let income = BuckMeLedgerService.frequentTemplates(from: rows, categories: categories, type: .income, now: now)
+        XCTAssertEqual(income.map(\.type), [.income])
+        XCTAssertEqual(income.map(\.categoryId), ["pay"])
+        XCTAssertEqual(BuckMeLedgerService.frequentTemplates(from: Array(rows.reversed()), categories: categories,
+                                                             type: .expense, now: now, limit: 2), Array(templates.prefix(2)))
+    }
+
+    @MainActor
+    func testFrequentTemplatesFallBackOnlyWhenFewerThanTwoEligibleRecentRowsExist() {
+        let category = BuckMeCategory(id: "food", name: "餐饮", icon: "fork.knife", kindRaw: "expense")
+        let now = date(2040, 4, 20, hour: 12)
+        let cutoff = Calendar.current.date(byAdding: .day, value: -45, to: now)!
+        let old = row(.expense, 60)
+        old.occurredAt = cutoff.addingTimeInterval(-1)
+        let boundary = row(.expense, 70)
+        boundary.occurredAt = cutoff
+        let today = row(.expense, 80)
+        today.occurredAt = now
+        today.deletedAt = now
+        let rows = [old, boundary, today]
+        func templates(limit: Int = 4) -> [QuickLogTemplate] {
+            BuckMeLedgerService.frequentTemplates(from: rows, categories: [category], type: .expense, now: now, limit: limit)
+        }
+        XCTAssertEqual(templates().map(\.count), [2])
+        XCTAssertEqual(templates().first?.typicalCents, 70)
+        today.deletedAt = nil
+        XCTAssertEqual(templates().map(\.count), [2])
+        XCTAssertEqual(templates().first?.typicalCents, 80)
+        XCTAssertTrue(templates(limit: 0).isEmpty)
+    }
+
+    @MainActor
+    func testLedgerCSVExportsLiveRowsNewestFirstWithBOMTimeZoneEscapesAndSigns() {
+        let base = date(2040, 2, 2, hour: 20)
+        let category = BuckMeCategory(id: "food", name: "示例,餐饮", icon: "fork.knife", kindRaw: "expense")
+        let expense = row(.expense, 1250)
+        expense.occurredAt = base
+        expense.note = "含,逗号和\"引号\"\r\n第二行"
+        let income = row(.income, 18_000)
+        income.occurredAt = base.addingTimeInterval(60)
+        let deposit = row(.vaultIn, 105)
+        deposit.occurredAt = base.addingTimeInterval(120)
+        let withdrawal = row(.vaultOut, 9)
+        withdrawal.occurredAt = base.addingTimeInterval(180)
+        let deleted = row(.expense, 1)
+        deleted.deletedAt = base
+        let csv = LedgerCSVExporter.export(transactions: [income, deleted, expense, withdrawal, deposit],
+                                           categories: [category], timeZone: TimeZone(secondsFromGMT: 8 * 3600)!)
+        XCTAssertEqual(Array(csv.utf8.prefix(3)), [0xEF, 0xBB, 0xBF])
+        let expected = ["\u{FEFF}日期,时间,类型,分类,金额(元),备注,来源",
+                        "2040-02-03,04:03:00,金库取出,vault_transfer,+0.09,,manual",
+                        "2040-02-03,04:02:00,金库存入,vault_transfer,-1.05,,manual",
+                        "2040-02-03,04:01:00,收入,other_income,+180.00,,manual",
+                        "2040-02-03,04:00:00,支出,\"示例,餐饮\",-12.50,\"含,逗号和\"\"引号\"\"\r\n第二行\",manual"]
+        XCTAssertEqual(csv, expected.joined(separator: "\r\n") + "\r\n")
+    }
+
+    func testWidgetSafeToSpendUsesTheSameCalendarForRolloverAndReadsLegacySnapshots() throws {
+        var east = utc
+        east.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let updated = date(2040, 2, 14, hour: 12)
+        let check = date(2040, 2, 14, hour: 17)
+        let snapshot = BuckMeWidgetSnapshot(todayExpenseCents: 800, monthExpenseCents: 900, budgetCents: 29_000,
+                                           macFundCents: 0, cycleStartDay: 15, moodRaw: "hopeful", updatedAt: updated)
+        XCTAssertEqual(snapshot.safeToSpend(on: check, calendar: utc).remainingBudgetCents, 28_100)
+        let rollover = snapshot.safeToSpend(on: check, calendar: east)
+        XCTAssertEqual(rollover.remainingBudgetCents, 29_000)
+        XCTAssertEqual(rollover.daysElapsed, 1)
+        XCTAssertEqual(rollover.dailySafeCents, 1_000)
+
+        let legacy = try JSONSerialization.data(withJSONObject: [
+            "todayExpenseCents": 800, "monthExpenseCents": 900, "budgetCents": 29_000, "macFundCents": 0,
+            "moodRaw": "hopeful", "updatedAt": updated.timeIntervalSinceReferenceDate
+        ])
+        let decoded = try JSONDecoder().decode(BuckMeWidgetSnapshot.self, from: legacy)
+        XCTAssertEqual(decoded.cycleStartDay, 1)
+        XCTAssertEqual(decoded.safeToSpend(on: check, calendar: east),
+                       BuckMeLedgerService.safeToSpend(monthExpenseCents: 900, budgetCents: 29_000, now: check, calendar: east))
     }
 
     func testNaturalBillingCycleMatchesCalendarMonth() {

@@ -18,6 +18,7 @@ struct QuickLogView: View {
     @State private var showsDate = false
     @State private var showsSettings = false
     @State private var showsCategories = false
+    @State private var showsReceiptScan = false
     @State private var notice: Notice?
     @FocusState private var editingNote: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -63,6 +64,7 @@ struct QuickLogView: View {
                         header
                         terminal
                         categoryGrid
+                        frequentStrip
                     }
                     .padding(.horizontal, 16).padding(.bottom, 10)
                 }
@@ -98,6 +100,17 @@ struct QuickLogView: View {
                 withAnimation { notice = nil }
             }
             .sheet(isPresented: $showsSettings) { NavigationStack { SettingsView() } }
+            .sheet(isPresented: $showsReceiptScan) {
+                ReceiptScanSheet(
+                    categories: categories,
+                    onPrefill: applyVisionItem,
+                    onCommitted: { message in
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            notice = Notice(text: message)
+                        }
+                    }
+                )
+            }
             .sheet(isPresented: $showsCategories) {
                 NavigationStack {
                     CategoryManagerView()
@@ -134,6 +147,7 @@ struct QuickLogView: View {
             editingNote = false
             showsSettings = false
             showsCategories = false
+            showsReceiptScan = false
             showsDate = false
         }
     }
@@ -145,6 +159,19 @@ struct QuickLogView: View {
                 .font(.system(size: 27, weight: .black, design: .rounded))
                 .foregroundStyle(BuckMeTheme.ink)
             Spacer()
+            Button {
+                editingNote = false
+                showsReceiptScan = true
+                HapticChoreographer.shared.play(.categoryDetent)
+            } label: {
+                Label("扫图", systemImage: "viewfinder")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(BuckMeTheme.purpleDark)
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(BuckMeTheme.keypadOperator, in: Capsule())
+            }
+            .buttonStyle(BuckMePressStyle())
+            .accessibilityLabel("扫图识账")
             Button {
                 editingNote = false
                 showsCategories = true
@@ -164,6 +191,12 @@ struct QuickLogView: View {
         let budget = sync.config.monthlyBudgetCents
         let projected = projectedSpend
         let risk = BuckMeLedgerService.riskProfile(monthExpenseCents: projected, budgetCents: budget)
+        let pace = BuckMeLedgerService.safeToSpend(
+            monthExpenseCents: projected,
+            budgetCents: budget,
+            now: .now,
+            cycleStartDay: sync.config.cycleStartDay
+        )
         return BuckMeHeroCard(padding: 14) {
             VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 6) {
@@ -215,7 +248,23 @@ struct QuickLogView: View {
                             .accessibilityLabel("本月预计支出 \(privacy.mask(CurrencyFormat.groupedYuan(projected)))，预算 \(privacy.mask(CurrencyFormat.groupedYuan(budget)))")
                         BuckMeHeroMeter(value: Double(projected) / Double(max(1, budget)),
                                         color: risk.mood == .hopeful ? .white : Color(hex: "#FFE2A1"))
-                        Text(risk.title).font(.caption2.weight(.medium))
+                        HStack(spacing: 6) {
+                            if budget > 0 {
+                                let safeText = pace.remainingBudgetCents >= 0
+                                    ? "剩 \(pace.daysRemaining) 天 · 日均安心花 \(privacy.mask(CurrencyFormat.shortYuan(pace.dailySafeCents)))"
+                                    : "剩 \(pace.daysRemaining) 天 · 已超支 \(privacy.mask(CurrencyFormat.shortYuan(-pace.remainingBudgetCents)))"
+                                Text(safeText)
+                                    .font(.caption2.weight(.medium).monospacedDigit())
+                                    .lineLimit(1).minimumScaleFactor(0.7)
+                                Spacer(minLength: 2)
+                                Text(pace.pacingLabel)
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(pace.isAheadOfPace ? Color(hex: "#FFE2A1") : .white.opacity(0.92))
+                                    .fixedSize()
+                            } else {
+                                Text(risk.title).font(.caption2.weight(.medium))
+                            }
+                        }
                     }
                     AmountVisibilityButton(privacy: privacy)
                 }
@@ -286,6 +335,80 @@ struct QuickLogView: View {
             }
         }
         .shadow(color: selected ? color.opacity(0.24) : .clear, radius: 3, y: 2)
+    }
+
+    @ViewBuilder
+    private var frequentStrip: some View {
+        let templates = BuckMeLedgerService.frequentTemplates(
+            from: transactions,
+            categories: categories,
+            type: type,
+            limit: 4
+        )
+        if !templates.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("高频常用")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(BuckMeTheme.muted)
+                ScrollView(.horizontal) {
+                    HStack(spacing: 7) {
+                        ForEach(templates) { template in
+                            let color = Color(hex: template.colorHex)
+                            Button {
+                                applyTemplate(template)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: template.icon)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(color)
+                                    Text(template.note.isEmpty ? template.categoryName : template.note)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(BuckMeTheme.ink)
+                                        .lineLimit(1)
+                                    Text(privacy.mask(CurrencyFormat.shortYuan(template.typicalCents)))
+                                        .font(.caption.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(BuckMeTheme.purpleDark)
+                                }
+                                .padding(.horizontal, 10).padding(.vertical, 7)
+                                .background(BuckMeTheme.card, in: Capsule())
+                                .overlay { Capsule().strokeBorder(BuckMeTheme.border, lineWidth: 0.75) }
+                            }
+                            .buttonStyle(BuckMePressStyle())
+                        }
+                    }
+                    .padding(.vertical, 1)
+                }
+                .scrollIndicators(.hidden)
+            }
+        }
+    }
+
+    private func applyTemplate(_ template: QuickLogTemplate) {
+        categoryID = template.categoryId
+        note = template.note
+        engine.expression = Self.cleanExpression(from: template.typicalCents)
+        HapticChoreographer.shared.play(.categoryDetent)
+    }
+
+    private func applyVisionItem(_ item: GeminiVisionItem) {
+        type = item.type
+        categoryID = item.categoryId
+        note = item.merchant
+        engine.expression = Self.cleanExpression(from: item.amountCents)
+        let parsedDate = ReceiptScanSheet.parseOccurredDate(item.occurredDate)
+        customDate = Calendar.current.isDateInToday(parsedDate) ? nil : parsedDate
+        withAnimation(.easeOut(duration: 0.18)) {
+            notice = Notice(text: "已回填识图结果，核对后点「记一笔」")
+        }
+    }
+
+    private static func cleanExpression(from cents: Int64) -> String {
+        let clamped = max(0, cents)
+        let units = clamped / 100
+        let fraction = clamped % 100
+        if fraction == 0 { return String(units) }
+        if fraction.isMultiple(of: 10) { return "\(units).\(fraction / 10)" }
+        return String(format: "%lld.%02lld", units, fraction)
     }
 
     private var noteAndDate: some View {

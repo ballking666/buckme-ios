@@ -98,13 +98,81 @@ struct QuickLogExpenseIntent: AppIntent {
 }
 
 private enum QuickLogError: LocalizedError {
-    case store, noCategories
+    case store, read, noCategories
 
     var errorDescription: String? {
         switch self {
         case .store: return "这笔没存上，请打开 buckme 看看账本"
+        case .read: return "暂时读不到账本，请打开 buckme 再试一次"
         case .noCategories: return "先在 buckme 的分类管理里启用对应的分类"
         }
+    }
+}
+
+private extension SyncConfig {
+    @MainActor static func load() -> SyncConfig { SyncManager.shared.config }
+}
+
+@MainActor
+private func shortcutContainer() throws -> ModelContainer {
+    try LedgerBook.appContainer ?? ModelContainer(for: BuckMeTransaction.self, BuckMeCategory.self)
+}
+
+struct CheckBudgetPaceIntent: AppIntent {
+    static var title: LocalizedStringResource = "查今天还能花多少"
+    static var openAppWhenRun: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let config = SyncConfig.load()
+        let now = Date.now
+        let cycle = BillingCycle.interval(containing: now, startDay: config.cycleStartDay)
+        let start = cycle.start, end = cycle.end
+        let descriptor = FetchDescriptor<BuckMeTransaction>(predicate: #Predicate {
+            $0.deletedAt == nil && $0.typeRaw == "expense" && $0.occurredAt >= start && $0.occurredAt < end
+        })
+        let spent: Int64
+        do {
+            let container = try shortcutContainer()
+            spent = try container.mainContext.fetch(descriptor).reduce(0) { $0 + $1.amountCents }
+        } catch { throw QuickLogError.read }
+        let pace = BuckMeLedgerService.safeToSpend(monthExpenseCents: spent, budgetCents: config.monthlyBudgetCents,
+                                                  now: now, cycleStartDay: config.cycleStartDay)
+        let expense = CurrencyFormat.groupedYuan(spent)
+        let daily = CurrencyFormat.groupedYuan(pace.dailySafeCents)
+        return .result(dialog: "buckme · 本周期已花 \(expense)，剩 \(pace.daysRemaining) 天，今天安心可花 \(daily)（\(pace.pacingLabel)）。")
+    }
+}
+
+struct DepositToVaultIntent: AppIntent {
+    static var title: LocalizedStringResource = "往金库存一笔"
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "存入金额（元）") var amountYuan: Double
+    @Parameter(title: "备注") var note: String?
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard let cents = QuickLogExpenseIntent.cents(from: amountYuan) else {
+            throw $amountYuan.needsValueError("金额得大于零，按元再填一次")
+        }
+        let container: ModelContainer
+        let balance: Int64
+        do {
+            container = try shortcutContainer()
+            let rows = try container.mainContext.fetch(FetchDescriptor<BuckMeTransaction>())
+            balance = LedgerBook.vaultBalance(in: rows)
+        } catch { throw QuickLogError.read }
+        let (newBalance, overflow) = balance.addingReportingOverflow(cents)
+        guard !overflow else { throw $amountYuan.needsValueError("金额超出金库可存范围，请重新填写") }
+        do {
+            try LedgerBook.record(.vaultIn, cents: cents, categoryID: "vault_transfer", note: note ?? "快捷存入金库",
+                                  source: "manual", in: container.mainContext, sync: false)
+        } catch { throw QuickLogError.store }
+        HapticChoreographer.shared.play(.vaultLockSnap)
+        let amount = CurrencyFormat.groupedYuan(cents)
+        let total = CurrencyFormat.groupedYuan(newBalance)
+        return .result(dialog: "buckme · 已向金库锁入 \(amount)，当前金库余额 \(total)。")
     }
 }
 
@@ -112,5 +180,9 @@ struct BuckMeShortcutsProvider: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: QuickLogExpenseIntent(), phrases: ["用 \(.applicationName) 记一笔"],
                     shortTitle: "记一笔", systemImageName: "plus.circle.fill")
+        AppShortcut(intent: CheckBudgetPaceIntent(), phrases: ["用 \(.applicationName) 查今天还能花多少"],
+                    shortTitle: "查今天还能花多少", systemImageName: "calendar")
+        AppShortcut(intent: DepositToVaultIntent(), phrases: ["用 \(.applicationName) 往金库存一笔"],
+                    shortTitle: "往金库存一笔", systemImageName: "lock.fill")
     }
 }

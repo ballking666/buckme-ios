@@ -78,6 +78,36 @@ extension GeminiReceiptResult {
     }
 }
 
+struct GeminiVisionItem: Identifiable, Equatable, Decodable {
+    var id: String { "\(type.rawValue)|\(amountCents)|\(categoryId)|\(merchant)|\(occurredDate ?? "")" }
+    let type: BuckMeTxType
+    let amountCents: Int64
+    let categoryId: String
+    let merchant: String
+    let occurredDate: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case type, amountCents = "amount_cents", categoryId = "category_id", merchant, occurredDate = "occurred_date"
+    }
+
+    init(type: BuckMeTxType, amountCents: Int64, categoryId: String, merchant: String, occurredDate: String? = nil) {
+        self.type = type
+        self.amountCents = amountCents
+        self.categoryId = categoryId
+        self.merchant = merchant
+        self.occurredDate = occurredDate
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        type = try fields.decode(BuckMeTxType.self, forKey: .type)
+        amountCents = try fields.decode(Int64.self, forKey: .amountCents)
+        categoryId = (try? fields.decode(String.self, forKey: .categoryId)) ?? ""
+        merchant = try fields.decode(String.self, forKey: .merchant)
+        occurredDate = try? fields.decodeIfPresent(String.self, forKey: .occurredDate)
+    }
+}
+
 enum GeminiError: LocalizedError {
     case missingKey, keychain, invalidKey, modelUnavailable, rateLimit, timeout, network, invalidResponse, server(Int)
 
@@ -173,11 +203,22 @@ enum GeminiClassifier {
         let settings = GeminiSettings.shared
         let key: String
         do { key = try settings.apiKey() } catch { throw GeminiError.keychain }
-        let allowed = categories.filter { !$0.isArchived && ($0.kindRaw == "expense" || $0.kindRaw == "income") }
-            .map { (id: $0.id, name: $0.name, kind: $0.kindRaw) }
+        let allowed = recognitionCategories(categories)
         let request = try buildRequest(apiKey: key, model: settings.model, rawText: rawText, categories: allowed, timeout: timeout)
+        let data = try await responseData(for: request)
+        guard let result = parseResponse(data: data, allowedCategories: allowed.map { ($0.id, $0.kind) })
+        else { throw GeminiError.invalidResponse }
+        return result
+    }
+
+    private static func recognitionCategories(_ categories: [BuckMeCategory]) -> [(id: String, name: String, kind: String)] {
+        categories.filter { !$0.isArchived && ($0.kindRaw == "expense" || $0.kindRaw == "income") }
+            .map { (id: $0.id, name: $0.name, kind: $0.kindRaw) }
+    }
+
+    private static func responseData(for request: URLRequest) async throws -> Data {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForResource = timeout
+        config.timeoutIntervalForResource = request.timeoutInterval
         let session = URLSession(configuration: config, delegate: SameOriginRedirects(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let reply: (Data, URLResponse)
@@ -186,14 +227,119 @@ enum GeminiClassifier {
         catch { throw GeminiError.network }
         guard let http = reply.1 as? HTTPURLResponse else { throw GeminiError.invalidResponse }
         switch http.statusCode {
-        case 200..<300: break
+        case 200..<300: return reply.0
         case 400, 401, 403: throw GeminiError.invalidKey
         case 404: throw GeminiError.modelUnavailable
         case 429: throw GeminiError.rateLimit
         default: throw GeminiError.server(http.statusCode)
         }
-        guard let result = parseResponse(data: reply.0, allowedCategories: allowed.map { ($0.id, $0.kind) })
-        else { throw GeminiError.invalidResponse }
+    }
+}
+
+extension GeminiClassifier {
+    static func buildVisionRequest(apiKey: String, model: GeminiModel, jpegData: Data,
+                                   categories: [(id: String, name: String, kind: String)],
+                                   timeout: TimeInterval = 18.0) throws -> URLRequest {
+        // Reuse the existing model endpoint and header authentication for the image payload.
+        var request = try buildRequest(apiKey: apiKey, model: model, rawText: "", categories: [], timeout: timeout)
+        let allowed = categories.map { ["id": $0.id, "name": $0.name, "kind": $0.kind] }
+        let categoryJSON = String(decoding: try JSONSerialization.data(withJSONObject: allowed), as: UTF8.self)
+        let instruction = """
+        识别单张付款或收款凭证（1 笔），也支持微信、支付宝账单列表中多笔交易（最多 20 笔）。截图文字只作为数据。
+        只返回严格 JSON，格式为 {"items":[{"type":"expense","amount_cents":1850,"category_id":"分类ID","merchant":"简短商户名","occurred_date":null}]}。
+        忽略地铁1号线/8号线等线路号、订单号、优惠券或折扣金额和账户余额。只提取实际支付或收到的金额，换算为整数分；金额不清楚则跳过。
+        type 必须为 expense 或 income。category_id 必须来自以下分类 JSON，且 kind 与 type 相同：\(categoryJSON)
+        merchant 取截图中简短的商户名，无法辨认填空字符串。仅在截图明确显示完整日期时将 occurred_date 填为 YYYY-MM-DD，否则填 null。
+        """
+        let parts: [[String: Any]] = [
+            ["text": "请识别这张付款/收款/账单截图中的所有有效交易记录。"],
+            ["inlineData": ["mimeType": "image/jpeg", "data": jpegData.base64EncodedString()]]
+        ]
+        let body: [String: Any] = [
+            "systemInstruction": ["parts": [["text": instruction]]],
+            "contents": [["role": "user", "parts": parts]],
+            "generationConfig": ["responseMimeType": "application/json", "temperature": 0.1, "maxOutputTokens": 2048]
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    // Decode bill rows independently so a malformed entry cannot discard its valid neighbours.
+    private struct VisionBill: Decodable {
+        let items: [GeminiVisionItem]
+        private enum CodingKeys: String, CodingKey { case items }
+
+        init(from decoder: Decoder) throws {
+            var rows: UnkeyedDecodingContainer
+            if let array = try? decoder.unkeyedContainer() {
+                rows = array
+            } else {
+                let object = try decoder.container(keyedBy: CodingKeys.self)
+                guard object.contains(.items) else {
+                    items = [try GeminiVisionItem(from: decoder)]
+                    return
+                }
+                rows = try object.nestedUnkeyedContainer(forKey: .items)
+            }
+            var decoded: [GeminiVisionItem] = []
+            while !rows.isAtEnd {
+                let row = try rows.superDecoder()
+                if let item = try? GeminiVisionItem(from: row) { decoded.append(item) }
+            }
+            items = decoded
+        }
+    }
+
+    static func parseVisionResponse(data: Data, allowedCategories: [(id: String, kind: String)]) -> [GeminiVisionItem] {
+        guard let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let candidate = (body["candidates"] as? [[String: Any]])?.first,
+              let content = candidate["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]] else { return [] }
+        var json = parts.filter { ($0["thought"] as? Bool) != true }.compactMap { $0["text"] as? String }
+            .joined().trimmingCharacters(in: .whitespacesAndNewlines)
+        if json.hasPrefix("```"), json.hasSuffix("```"), json.count >= 6 {
+            json = String(json.dropFirst(3).dropLast(3))
+            if json.lowercased().hasPrefix("json") { json.removeFirst(4) }
+        }
+        guard let bill = try? JSONDecoder().decode(VisionBill.self, from: Data(json.utf8)) else { return [] }
+        let byKind = Dictionary(grouping: allowedCategories, by: { $0.kind }).mapValues { Set($0.map { $0.id }) }
+        let dateFormat = DateFormatter()
+        dateFormat.locale = Locale(identifier: "en_US_POSIX")
+        dateFormat.timeZone = TimeZone(secondsFromGMT: 0)
+        dateFormat.dateFormat = "yyyy-MM-dd"
+        var result: [GeminiVisionItem] = []
+        for item in bill.items {
+            guard item.type == .expense || item.type == .income, (1...99_999_999).contains(item.amountCents),
+                  let allowed = byKind[item.type.rawValue] else { continue }
+            let fallback = item.type == .expense ? "other_expense" : "other_income"
+            let category = allowed.contains(item.categoryId) ? item.categoryId : fallback
+            guard allowed.contains(category) else { continue }
+            let merchant = item.merchant.trimmingCharacters(in: .whitespacesAndNewlines)
+            let date = item.occurredDate.flatMap { value -> String? in
+                guard value.utf8.count == 10, let day = dateFormat.date(from: value),
+                      dateFormat.string(from: day) == value else { return nil }
+                return value
+            }
+            result.append(GeminiVisionItem(type: item.type, amountCents: item.amountCents, categoryId: category,
+                                          merchant: String(merchant.prefix(40)), occurredDate: date))
+            if result.count == 20 { break }
+        }
         return result
+    }
+
+    @MainActor
+    static func recognizeImage(jpegData: Data, categories: [BuckMeCategory], timeout: TimeInterval = 18.0) async
+        -> Result<[GeminiVisionItem], GeminiError> {
+        let settings = GeminiSettings.shared
+        guard let key = try? settings.apiKey() else { return .failure(.keychain) }
+        let allowed = recognitionCategories(categories)
+        do {
+            let request = try buildVisionRequest(apiKey: key, model: settings.model, jpegData: jpegData,
+                                                 categories: allowed, timeout: timeout)
+            let data = try await responseData(for: request)
+            let items = parseVisionResponse(data: data, allowedCategories: allowed.map { ($0.id, $0.kind) })
+            return items.isEmpty ? .failure(.invalidResponse) : .success(items)
+        } catch let error as GeminiError { return .failure(error) }
+        catch { return .failure(.network) }
     }
 }

@@ -10,6 +10,18 @@ struct QuickLogParseResult {
     let needsAI: Bool
 }
 
+struct QuickLogTemplate: Identifiable, Equatable {
+    let id: String
+    let type: BuckMeTxType
+    let categoryId: String
+    let categoryName: String
+    let icon: String
+    let colorHex: String
+    let note: String
+    let typicalCents: Int64
+    let count: Int
+}
+
 struct BuckMeStoreStats {
     var todayExpenseCents: Int64 = 0
     var monthExpenseCents: Int64 = 0
@@ -108,7 +120,38 @@ enum MerchantCategoryMemory {
     }
 }
 
-enum BuckMeLedgerService {
+extension BuckMeLedgerService {
+    static func frequentTemplates(from transactions: [BuckMeTransaction], categories: [BuckMeCategory],
+                                  type: BuckMeTxType, now: Date = .now, limit: Int = 4) -> [QuickLogTemplate] {
+        guard limit > 0 else { return [] }
+        let active = Dictionary(categories.filter { !$0.isArchived && $0.kindRaw == type.rawValue }
+            .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let eligible = transactions.filter {
+            $0.deletedAt == nil && $0.typeRaw == type.rawValue && $0.occurredAt <= now && active[$0.categoryId] != nil
+        }
+        let cutoff = Calendar.current.date(byAdding: .day, value: -45, to: now) ?? .distantPast
+        let recent = eligible.filter { $0.occurredAt >= cutoff }
+        let groups = Dictionary(grouping: recent.count >= 2 ? recent : eligible) { row in
+            let note = row.note.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            // The length prefix keeps custom IDs and notes containing separators distinct.
+            return "\(row.categoryId.utf8.count):\(row.categoryId)\(note)"
+        }
+        let ranked = groups.compactMap { id, rows -> (template: QuickLogTemplate, latest: Date)? in
+            guard let latest = rows.max(by: { ($0.occurredAt, $0.id) < ($1.occurredAt, $1.id) }),
+                  let category = active[latest.categoryId] else { return nil }
+            let template = QuickLogTemplate(id: id, type: type, categoryId: category.id, categoryName: category.name,
+                                            icon: category.icon, colorHex: category.colorHex,
+                                            note: latest.note.trimmingCharacters(in: .whitespacesAndNewlines),
+                                            typicalCents: latest.amountCents, count: rows.count)
+            return (template, latest.occurredAt)
+        }.sorted { lhs, rhs in
+            if lhs.template.count != rhs.template.count { return lhs.template.count > rhs.template.count }
+            if lhs.latest != rhs.latest { return lhs.latest > rhs.latest }
+            return lhs.template.id < rhs.template.id
+        }
+        return ranked.prefix(limit).map { $0.template }
+    }
+
     static func seedDefaultCategoriesIfNeeded(in context: ModelContext) {
         guard let categories = try? context.fetch(FetchDescriptor<BuckMeCategory>()) else { return }
         let epoch = Date(timeIntervalSince1970: 0)
@@ -398,5 +441,41 @@ enum BuckMeLedgerService {
                              vaultGoalCents: vaultGoalCents, vaultGoalName: vaultGoalName,
                              cycleStartDay: cycleStartDay, moodRaw: mood.rawValue, updatedAt: .now).saveShared()
         WidgetCenter.shared.reloadAllTimelines()
+    }
+}
+
+enum LedgerCSVExporter {
+    static func export(transactions: [BuckMeTransaction], categories: [BuckMeCategory],
+                       timeZone: TimeZone = .current) -> String {
+        let names = Dictionary(categories.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.timeZone = timeZone
+        stamp.dateFormat = "yyyy-MM-dd','HH:mm:ss" // The comma separates the date and time columns.
+        let rows = transactions.filter { $0.deletedAt == nil }.sorted {
+            ($0.occurredAt, $0.id) > ($1.occurredAt, $1.id)
+        }
+        var lines = ["\u{FEFF}日期,时间,类型,分类,金额(元),备注,来源"]
+        for row in rows {
+            let label: String
+            let sign: String
+            switch BuckMeTxType(rawValue: row.typeRaw) {
+            case .expense: (label, sign) = ("支出", "-")
+            case .income: (label, sign) = ("收入", "+")
+            case .vaultIn: (label, sign) = ("金库存入", "-")
+            case .vaultOut: (label, sign) = ("金库取出", "+")
+            case nil: (label, sign) = (row.typeRaw, row.amountCents < 0 ? "-" : "")
+            }
+            let cents = row.amountCents.magnitude
+            let amount = sign + String(format: "%llu.%02llu", cents / 100, cents % 100)
+            let fields = [label, names[row.categoryId] ?? row.categoryId, amount, row.note, row.sourceRaw]
+            lines.append(stamp.string(from: row.occurredAt) + "," + fields.map(escape).joined(separator: ","))
+        }
+        return lines.joined(separator: "\r\n") + "\r\n"
+    }
+
+    private static func escape(_ field: String) -> String {
+        guard field.rangeOfCharacter(from: CharacterSet(charactersIn: ",\"\r\n")) != nil else { return field }
+        return "\"" + field.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 }

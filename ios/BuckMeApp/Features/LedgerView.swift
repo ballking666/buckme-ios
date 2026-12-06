@@ -1,10 +1,30 @@
 import Charts
+import CoreTransferable
 import Foundation
 import SwiftData
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum LedgerChartMode: String, CaseIterable {
     case breakdown, trend, calendar
+}
+
+private enum LedgerRowFilter: String, CaseIterable, Identifiable {
+    case all, expense, income, tutoring
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: return "全部"
+        case .expense: return "支出"
+        case .income: return "收入"
+        case .tutoring: return "兼职家教"
+        }
+    }
+}
+
+private enum LedgerSortOrder: String, CaseIterable {
+    case recent, amount
+    var title: String { self == .recent ? "按时间" : "按金额" }
 }
 
 @MainActor
@@ -20,6 +40,8 @@ struct LedgerView: View {
     @State private var chartMode = LedgerChartMode.breakdown
     @State private var selectedDay: Date?
     @State private var filterID: String?
+    @State private var rowFilter: LedgerRowFilter = .all
+    @State private var sortOrder: LedgerSortOrder = .recent
     @State private var editing: BuckMeTransaction?
     @State private var showsReport = false
     @State private var deletions: [UndoDeletion] = []
@@ -42,14 +64,26 @@ struct LedgerView: View {
         BillingCycle.interval(containing: month, startDay: sync.config.cycleStartDay)
     }
 
-    private func groups(in rows: [BuckMeTransaction], categories: [String: BuckMeCategory]) -> [DayGroup] {
+    private func filteredRows(in rows: [BuckMeTransaction], categories: [String: BuckMeCategory]) -> [BuckMeTransaction] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = rows.filter { row in
+        return rows.filter { row in
             if let selectedDay, !Calendar.current.isDate(row.occurredAt, inSameDayAs: selectedDay) { return false }
             if let filterID, row.categoryId != filterID || row.typeRaw != BuckMeTxType.expense.rawValue { return false }
+            switch rowFilter {
+            case .all: break
+            case .expense:
+                if row.typeRaw != BuckMeTxType.expense.rawValue { return false }
+            case .income:
+                if row.typeRaw != BuckMeTxType.income.rawValue { return false }
+            case .tutoring:
+                if row.sourceRaw != "vessel_tutoring" && row.categoryId != "tutoring_income" { return false }
+            }
             return query.isEmpty || row.note.localizedCaseInsensitiveContains(query)
                 || categoryName(for: row, category: categories[row.categoryId]).localizedCaseInsensitiveContains(query)
         }
+    }
+
+    private func groups(in matches: [BuckMeTransaction]) -> [DayGroup] {
         let grouped = Dictionary(grouping: matches) { Calendar.current.startOfDay(for: $0.occurredAt) }
         return grouped.map { DayGroup(id: $0.key, rows: $0.value) }.sorted { $0.id > $1.id }
     }
@@ -69,9 +103,12 @@ struct LedgerView: View {
     var body: some View {
         let rows = LedgerBook.monthRows(transactions, containing: month)
         let byID = Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0) })
-        let days = groups(in: rows, categories: byID)
+        let matches = filteredRows(in: rows, categories: byID)
+        let days = groups(in: matches)
+        let sortedByAmount = matches.sorted { $0.amountCents == $1.amountCents ? $0.occurredAt > $1.occurredAt : $0.amountCents > $1.amountCents }
         let expenses = rows.filter { $0.typeRaw == BuckMeTxType.expense.rawValue }
         let slices = expenseSlices(expenses, categories: byID)
+        let cycleTitle = BillingCycle.title(for: interval, startDay: sync.config.cycleStartDay)
         return NavigationStack {
             List {
                 Group {
@@ -79,15 +116,25 @@ struct LedgerView: View {
                     LedgerChart(rows: rows, slices: slices, interval: interval, filterID: $filterID,
                                 mode: $chartMode, selectedDay: $selectedDay, onBackfillDate: onBackfillDate, privacy: privacy)
                         .padding(.bottom, 12)
-                    searchBar.padding(.bottom, 12)
-                    ForEach(days) { day in
-                        dayHeader(day)
-                        ForEach(day.rows, id: \.id) { row in
-                            dayRow(row, category: byID[row.categoryId], last: row.id == day.rows.last?.id)
+                    searchBar.padding(.bottom, 8)
+                    filterAndSortStrip.padding(.bottom, 12)
+                    if sortOrder == .amount {
+                        if !sortedByAmount.isEmpty {
+                            amountSortHeader(count: sortedByAmount.count)
+                            ForEach(sortedByAmount, id: \.id) { row in
+                                dayRow(row, category: byID[row.categoryId], last: row.id == sortedByAmount.last?.id, showDate: true)
+                            }
+                        }
+                    } else {
+                        ForEach(days) { day in
+                            dayHeader(day)
+                            ForEach(day.rows, id: \.id) { row in
+                                dayRow(row, category: byID[row.categoryId], last: row.id == day.rows.last?.id)
+                            }
                         }
                     }
-                    if days.isEmpty {
-                        let emptyTitle = search.isEmpty && filterID == nil ? "这个月还没开账" : "没找到这笔账"
+                    if matches.isEmpty {
+                        let emptyTitle = search.isEmpty && filterID == nil && rowFilter == .all ? "这个月还没开账" : "没找到这笔账"
                         ContentUnavailableView(selectedDay == nil ? emptyTitle : "这天没有流水", systemImage: "list.bullet.rectangle")
                     }
                     Color.clear.frame(height: 28).accessibilityHidden(true)
@@ -103,7 +150,19 @@ struct LedgerView: View {
             .navigationTitle("月度对账单")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    ShareLink(
+                        item: LedgerCSVTransfer(
+                            filename: "buckme-\(cycleTitle.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: " ", with: "")).csv",
+                            csv: LedgerCSVExporter.export(transactions: matches, categories: categories)
+                        ),
+                        preview: SharePreview("buckme \(cycleTitle) 对账单.csv")
+                    ) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(matches.isEmpty)
+                    .accessibilityLabel("导出当前账单 CSV")
                     Button {
                         HapticChoreographer.shared.play(.categoryDetent)
                         showsReport = true
@@ -199,6 +258,28 @@ struct LedgerView: View {
                     BuckMeHeroMeter(value: Double(expense) / Double(max(1, budget)),
                                     color: risk.mood == .hopeful ? .white : Color(hex: "#FFE2A1"))
                 }
+                if budget > 0 && BillingCycle.contains(.now, in: interval) {
+                    let pace = BuckMeLedgerService.safeToSpend(
+                        monthExpenseCents: expense,
+                        budgetCents: budget,
+                        now: .now,
+                        cycleStartDay: sync.config.cycleStartDay
+                    )
+                    HStack(spacing: 6) {
+                        let summary = pace.remainingBudgetCents >= 0
+                            ? "剩 \(pace.daysRemaining) 天 · 日均安心花 \(privacy.mask(CurrencyFormat.shortYuan(pace.dailySafeCents)))"
+                            : "剩 \(pace.daysRemaining) 天 · 已超预算 \(privacy.mask(CurrencyFormat.shortYuan(-pace.remainingBudgetCents)))"
+                        Text(summary)
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .lineLimit(1).minimumScaleFactor(0.7)
+                        Spacer(minLength: 4)
+                        Text(pace.pacingLabel)
+                            .font(.caption2.bold())
+                            .foregroundStyle(pace.isAheadOfPace ? Color(hex: "#FFE2A1") : .white.opacity(0.92))
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(.black.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
+                }
             }
         }
     }
@@ -241,6 +322,57 @@ struct LedgerView: View {
         .overlay { Capsule().strokeBorder(BuckMeTheme.border, lineWidth: 0.75) }
     }
 
+    private var filterAndSortStrip: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal) {
+                HStack(spacing: 6) {
+                    ForEach(LedgerRowFilter.allCases) { item in
+                        let active = rowFilter == item
+                        Button {
+                            rowFilter = item
+                            HapticChoreographer.shared.play(.categoryDetent)
+                        } label: {
+                            Text(item.title)
+                                .font(.caption.weight(active ? .bold : .medium))
+                                .foregroundStyle(active ? BuckMeTheme.purpleDark : BuckMeTheme.ink)
+                                .padding(.horizontal, 11).padding(.vertical, 6)
+                                .background(active ? BuckMeTheme.keypadOperator : BuckMeTheme.card, in: Capsule())
+                                .overlay { Capsule().strokeBorder(active ? BuckMeTheme.purple : BuckMeTheme.border, lineWidth: 0.8) }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(active ? .isSelected : [])
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+            .scrollIndicators(.hidden)
+
+            Button {
+                sortOrder = sortOrder == .recent ? .amount : .recent
+                HapticChoreographer.shared.play(.categoryDetent)
+            } label: {
+                Label(sortOrder.title, systemImage: "arrow.up.arrow.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(BuckMeTheme.purpleDark)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(BuckMeTheme.keypadOperator, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+        }
+    }
+
+    private func amountSortHeader(count: Int) -> some View {
+        HStack {
+            Text("按金额从高到低").font(.subheadline.bold()).foregroundStyle(BuckMeTheme.ink)
+            Spacer()
+            LedgerBadge("共 \(count) 笔")
+        }
+        .padding(.horizontal, 13).padding(.vertical, 10)
+        .background(BuckMeTheme.card, in: UnevenRoundedRectangle(topLeadingRadius: 16, topTrailingRadius: 16))
+        .accessibilityAddTraits(.isHeader)
+    }
+
     private func dayHeader(_ day: DayGroup) -> some View {
         let date = day.id.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
         let weekday = day.id.formatted(.dateTime.weekday(.abbreviated).locale(Locale(identifier: "zh_CN")))
@@ -254,10 +386,10 @@ struct LedgerView: View {
         .accessibilityAddTraits(.isHeader)
     }
 
-    private func dayRow(_ row: BuckMeTransaction, category: BuckMeCategory?, last: Bool) -> some View {
+    private func dayRow(_ row: BuckMeTransaction, category: BuckMeCategory?, last: Bool, showDate: Bool = false) -> some View {
         let shape = UnevenRoundedRectangle(bottomLeadingRadius: last ? 16 : 0, bottomTrailingRadius: last ? 16 : 0)
         return Button { editing = row } label: {
-            transactionRow(row, category: category)
+            transactionRow(row, category: category, showDate: showDate)
                 .padding(.horizontal, 13).padding(.vertical, 9)
                 .background(BuckMeTheme.card, in: shape)
                 .overlay(alignment: .top) {
@@ -276,21 +408,28 @@ struct LedgerView: View {
         return category?.name ?? "未分类"
     }
 
-    private func transactionRow(_ row: BuckMeTransaction, category: BuckMeCategory?) -> some View {
+    private func transactionRow(_ row: BuckMeTransaction, category: BuckMeCategory?, showDate: Bool = false) -> some View {
         let outgoing = row.typeRaw == BuckMeTxType.expense.rawValue || row.typeRaw == BuckMeTxType.vaultIn.rawValue
         let color = category.map { Color(hex: $0.colorHex) } ?? BuckMeTheme.muted
         return HStack(spacing: 10) {
             Image(systemName: category?.icon ?? "circle.grid.2x2").foregroundStyle(color)
                 .frame(width: 36, height: 36).background(color.opacity(0.15), in: Circle())
             VStack(alignment: .leading, spacing: 3) {
-                Text(categoryName(for: row, category: category)).font(.subheadline.weight(.semibold))
+                HStack(spacing: 5) {
+                    Text(categoryName(for: row, category: category)).font(.subheadline.weight(.semibold))
+                    if showDate {
+                        Text(row.occurredAt.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN"))))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(BuckMeTheme.muted)
+                    }
+                }
                 if !row.note.isEmpty { Text(row.note).font(.caption).foregroundStyle(BuckMeTheme.muted).lineLimit(1) }
                 HStack(spacing: 3) {
                     if row.amountCents >= 100_000 { LedgerBadge("大出血") }
                     if row.typeRaw == BuckMeTxType.vaultIn.rawValue { LedgerBadge("已锁金库") }
                     if row.id.hasPrefix("rec-") { LedgerBadge("周期固定") }
                     switch row.sourceRaw {
-                    case "shortcut_ocr": LedgerBadge("快捷指令")
+                    case "shortcut_ocr": LedgerBadge("识图/快捷")
                     case "apple_pay": LedgerBadge("钱包支付")
                     case "vessel_tutoring": LedgerBadge("家教同步")
                     case "vessel_vault": LedgerBadge("金库同步")
@@ -638,5 +777,20 @@ private struct LedgerEditView: View {
             dismiss()
         }
         catch { errorMessage = "改动没存上，再试一次" }
+    }
+}
+
+private struct LedgerCSVTransfer: Transferable {
+    let filename: String
+    let csv: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .commaSeparatedText) { (item: LedgerCSVTransfer) in
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url = folder.appendingPathComponent(item.filename)
+            try Data(item.csv.utf8).write(to: url, options: .atomic)
+            return SentTransferredFile(url)
+        }
     }
 }

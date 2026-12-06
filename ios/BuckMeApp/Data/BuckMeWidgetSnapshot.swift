@@ -1,5 +1,44 @@
 import Foundation
 
+struct SafeToSpendSummary: Equatable {
+    let remainingBudgetCents: Int64
+    let daysRemaining: Int
+    let totalDaysInCycle: Int
+    let daysElapsed: Int
+    let dailySafeCents: Int64
+    let timeProgress: Double
+    let budgetProgress: Double
+    let pacingLabel: String
+    let isAheadOfPace: Bool
+}
+
+// Both the app and the widget compile this file. App-only ledger operations extend this type.
+enum BuckMeLedgerService {
+    static func safeToSpend(monthExpenseCents: Int64, budgetCents: Int64, now: Date = .now,
+                            cycleStartDay: Int = 1, calendar: Calendar = .current) -> SafeToSpendSummary {
+        let cycle = BillingCycle.interval(containing: now, startDay: cycleStartDay, calendar: calendar)
+        let days = BillingCycle.days(in: cycle, calendar: calendar)
+        let total = max(1, days.count)
+        let today = calendar.startOfDay(for: now)
+        let elapsed = min(total, max(1, days.prefix { $0 <= today }.count))
+        let remainingDays = max(1, total - elapsed + 1)
+        let timeProgress = Double(elapsed) / Double(total)
+        let remaining = budgetCents > 0 ? budgetCents - monthExpenseCents : 0
+        let progress = budgetCents > 0 ? Double(max(0, monthExpenseCents)) / Double(budgetCents) : 0
+        let ahead = remaining < 0 || progress > timeProgress + 0.12
+        let label: String
+        if budgetCents <= 0 { label = "未设预算" }
+        else if remaining < 0 { label = "已超预算" }
+        else if ahead { label = "花销偏快" }
+        else { label = "节奏稳健" }
+        return SafeToSpendSummary(remainingBudgetCents: remaining, daysRemaining: remainingDays,
+                                  totalDaysInCycle: total, daysElapsed: elapsed,
+                                  dailySafeCents: max(0, remaining) / Int64(remainingDays),
+                                  timeProgress: timeProgress, budgetProgress: progress,
+                                  pacingLabel: label, isAheadOfPace: ahead)
+    }
+}
+
 struct BuckMeWidgetSnapshot: Codable {
     var todayExpenseCents: Int64
     var monthExpenseCents: Int64
@@ -55,8 +94,18 @@ struct BuckMeWidgetSnapshot: Codable {
     }
 
     func monthExpense(on date: Date) -> Int64 {
-        let cycle = BillingCycle.interval(containing: date, startDay: cycleStartDay)
+        monthExpense(on: date, calendar: .current)
+    }
+
+    private func monthExpense(on date: Date, calendar: Calendar) -> Int64 {
+        let cycle = BillingCycle.interval(containing: date, startDay: cycleStartDay, calendar: calendar)
         return BillingCycle.contains(updatedAt, in: cycle) ? monthExpenseCents : 0
+    }
+
+    func safeToSpend(on date: Date, calendar: Calendar = .current) -> SafeToSpendSummary {
+        BuckMeLedgerService.safeToSpend(monthExpenseCents: monthExpense(on: date, calendar: calendar),
+                                        budgetCents: budgetCents, now: date,
+                                        cycleStartDay: cycleStartDay, calendar: calendar)
     }
 
     func saveShared() {

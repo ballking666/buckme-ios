@@ -115,13 +115,23 @@ private struct LedgerWidgetView: View {
     }
 
     private var medium: some View {
-        HStack(spacing: 12) {
+        let pace = entry.snapshot.safeToSpend(on: entry.date)
+        return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 brand(BuckMeTheme.purpleDark)
                 Spacer(minLength: 0)
                 today(BuckMeTheme.ink)
                 Spacer(minLength: 0)
-                Text("本月预算").font(.caption2.weight(.semibold)).foregroundStyle(BuckMeTheme.muted)
+                if entry.snapshot.budgetCents > 0 {
+                    Text(pace.remainingBudgetCents >= 0
+                         ? "剩\(pace.daysRemaining)天 · 安心花 \(CurrencyFormat.shortYuan(pace.dailySafeCents))/天"
+                         : "已超预算 \(CurrencyFormat.shortYuan(-pace.remainingBudgetCents))")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(pace.isAheadOfPace ? BuckMeTheme.danger : BuckMeTheme.purpleDark)
+                        .lineLimit(1).minimumScaleFactor(0.65)
+                } else {
+                    Text("本月预算").font(.caption2.weight(.semibold)).foregroundStyle(BuckMeTheme.muted)
+                }
                 ProgressView(value: entry.budgetProgress)
                     .tint(entry.month > entry.snapshot.budgetCents ? BuckMeTheme.danger : BuckMeTheme.purple)
                 Text("\(CurrencyFormat.shortYuan(entry.month)) / \(CurrencyFormat.shortYuan(entry.snapshot.budgetCents))")
