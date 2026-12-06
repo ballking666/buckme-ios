@@ -1,46 +1,16 @@
-import { readFileSync } from "node:fs";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { URL } from "node:url";
+import type { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker, { type BuckMeCategoryDTO, type BuckMeTransactionDTO, type BuckMeVaultSummaryDTO, type Env } from "./index";
+import { schema, testD1 } from "./testD1";
 
-const schema = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
 const token = crypto.randomUUID();
 let sqlite: DatabaseSync;
 let env: Env;
 
-// Execute the Worker's actual prepared statements and roll back the whole batch on a SQL error, as D1 does.
-class Statement {
-  constructor(readonly sql: string, readonly args: SQLInputValue[] = []) {}
-  bind(...args: SQLInputValue[]) {
-    if (args.length > 100 || args.some((arg) => typeof arg === "string" && Buffer.byteLength(arg) > 2_000_000)) {
-      throw new Error("D1 binding limit");
-    }
-    return new Statement(this.sql, args);
-  }
-  rows() { return sqlite.prepare(this.sql).all(...this.args); }
-  async all() { return { results: this.rows(), success: true }; }
-  async first() { return this.rows()[0] ?? null; }
-}
-
 beforeEach(() => {
-  sqlite = new DatabaseSync(":memory:");
-  sqlite.exec(schema);
-  const db = {
-    prepare: (sql: string) => new Statement(sql),
-    async batch(statements: Statement[]) {
-      sqlite.exec("BEGIN");
-      try {
-        const results = statements.map((statement) => ({ results: statement.rows(), success: true }));
-        sqlite.exec("COMMIT");
-        return results;
-      } catch (error) {
-        sqlite.exec("ROLLBACK");
-        throw error;
-      }
-    },
-  };
-  env = { DB: db as unknown as D1Database, BUCKME_SYNC_TOKEN: token };
+  const database = testD1();
+  sqlite = database.sqlite;
+  env = { DB: database.db, BUCKME_SYNC_TOKEN: token };
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); sqlite.close(); });
 

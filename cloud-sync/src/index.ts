@@ -1,4 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { choice, InputError, instant, integer, object, text, type Fields } from "./validation";
+import { vesselHealth, vesselPull, vesselPush } from "./vessel";
 import { inferCategory, parseReceipt, unsupportedReceipt, yuanToCents, type BuckMeTxType } from "./parser";
 export type { BuckMeTxType } from "./parser";
 
@@ -12,7 +14,6 @@ export interface Env {
 const txTypes = ["expense", "income", "vault_in", "vault_out"] as const;
 const sources = ["manual", "shortcut_ocr", "apple_pay", "vessel_tutoring", "vessel_vault"] as const;
 const kinds = ["expense", "income", "vault"] as const;
-type Fields = Record<string, unknown>;
 
 export interface BuckMeTransactionDTO {
   id: string;
@@ -45,45 +46,10 @@ export interface BuckMeVaultSummaryDTO {
   updated_at: string;
 }
 
-class InputError extends Error {}
-
-function object(value: unknown): Fields {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new InputError("需要 JSON 对象");
-  return value as Fields;
-}
-
 function list(value: unknown): unknown[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) throw new InputError("交易和分类都需要用数组传入");
   return value;
-}
-
-function text(value: unknown, field: string, allowEmpty = false): string {
-  if (typeof value !== "string" || (!allowEmpty && !value.trim())) throw new InputError(`请检查 ${field}`);
-  return value;
-}
-
-function integer(value: unknown, field: string, minimum = Number.MIN_SAFE_INTEGER): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
-    throw new InputError(`请检查 ${field} 的整数范围`);
-  }
-  return value;
-}
-
-function choice<T extends string>(value: unknown, choices: readonly T[], field: string): T {
-  if (!choices.includes(value as T)) throw new InputError(`无法识别 ${field}`);
-  return value as T;
-}
-
-function instant(value: unknown, field: string): string {
-  const raw = text(value, field);
-  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})$/.exec(raw);
-  const ms = Date.parse(raw);
-  if (!match || !Number.isFinite(ms) || new Date(match[1] + "Z").toISOString().slice(0, 19) !== match[1]) {
-    throw new InputError(`${field} 需要带时区的 ISO 8601 时间`);
-  }
-  const submillis = (match[2] ?? "").slice(3).replace(/0+$/, "");
-  return new Date(ms).toISOString().slice(0, -1) + submillis + "Z";
 }
 
 function transaction(value: unknown): BuckMeTransactionDTO {
@@ -349,6 +315,7 @@ function json(body: unknown, status = 200, headers: Record<string, string> = {})
 }
 
 const routes = new Map([
+  ["/api/vessel/health", "GET"], ["/api/vessel/sync/pull", "GET"], ["/api/vessel/sync/push", "POST"],
   ["/api/buckme/health", "GET"], ["/api/buckme/sync/pull", "GET"], ["/api/buckme/sync/push", "POST"],
   ["/api/buckme/quick-log", "POST"], ["/api/buckme/sync/vault-mirror", "POST"],
 ]);
@@ -363,12 +330,15 @@ export default {
     if (!method) return json({ ok: false, error: "接口不存在" }, 404);
     if (request.method !== method) return json({ ok: false, error: "请求方法不对" }, 405, { Allow: method });
     try {
+      if (url.pathname === "/api/vessel/health") return json(await vesselHealth(env.DB));
+      if (url.pathname === "/api/vessel/sync/pull") return json(await vesselPull(env.DB, url.searchParams.get("since")));
       if (url.pathname === "/api/buckme/health") {
         if (!await env.DB.prepare("SELECT id FROM buckme_meta WHERE id = 1").first()) throw new Error("schema");
         return json({ ok: true, server_time: new Date().toISOString(), gemini_configured: Boolean(env.GEMINI_API_KEY?.trim()) });
       }
       if (url.pathname === "/api/buckme/sync/pull") return json(await pull(env.DB, url.searchParams.get("since")));
       const body = object(await request.json().catch(() => { throw new InputError("请求正文需要有效的 JSON"); }));
+      if (url.pathname === "/api/vessel/sync/push") return json(await vesselPush(env.DB, body));
       if (url.pathname === "/api/buckme/sync/push") return json(await push(env.DB, body));
       if (url.pathname === "/api/buckme/sync/vault-mirror") return json(await mirrorVault(env.DB, body));
       return await quickLog(env, body);

@@ -78,3 +78,66 @@ SELECT defaults.*, 0, (SELECT cursor_ms + 1 FROM buckme_meta WHERE id = 1) FROM 
 UPDATE buckme_categories SET name = '兼职收入', icon = 'briefcase.fill', color_hex = '#2B9348', sort_order = 13 WHERE id = 'tutoring_income' AND name = '家教收入' AND updated_at = '1970-01-01T00:00:00.000Z';
 UPDATE buckme_categories SET sort_order = 19 WHERE id = 'other_income' AND sort_order < 19 AND updated_at = '1970-01-01T00:00:00.000Z';
 UPDATE buckme_categories SET sort_order = 20 WHERE id = 'vault_transfer' AND sort_order < 20 AND updated_at = '1970-01-01T00:00:00.000Z';
+
+CREATE TABLE IF NOT EXISTS vessel_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  cursor_ms INTEGER NOT NULL DEFAULT 0,
+  timer_active INTEGER NOT NULL DEFAULT 0,
+  timer_container_id TEXT,
+  timer_container_title TEXT,
+  timer_accumulated_sec INTEGER NOT NULL DEFAULT 0,
+  timer_started_at INTEGER,
+  timer_updated_at TEXT NOT NULL DEFAULT '1970-01-01T00:00:00.000Z',
+  timer_changed_ms INTEGER NOT NULL DEFAULT 0,
+  tutor_tunnel_url TEXT,
+  tutor_tunnel_updated_at TEXT NOT NULL DEFAULT '1970-01-01T00:00:00.000Z',
+  tutor_tunnel_changed_ms INTEGER NOT NULL DEFAULT 0
+) STRICT;
+INSERT OR IGNORE INTO vessel_meta (id) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS vessel_stages (
+  id TEXT PRIMARY KEY, code TEXT NOT NULL, title TEXT NOT NULL, theme TEXT NOT NULL,
+  date_range_label TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('active','upcoming','completed')),
+  sort_order INTEGER NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT, changed_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS vessel_containers (
+  id TEXT PRIMARY KEY, stage_id TEXT NOT NULL, code TEXT, title TEXT NOT NULL,
+  category TEXT NOT NULL CHECK (category IN ('academic','tech','career','finance','interest')),
+  archetype TEXT NOT NULL CHECK (archetype IN ('time','fund','milestone','open','pathway')),
+  accent TEXT NOT NULL CHECK (accent IN ('coral','cyan','gold','amber')),
+  soft_budget_minutes INTEGER, soft_budget_cents INTEGER, deadline_date TEXT,
+  deadline_status TEXT NOT NULL CHECK (deadline_status IN ('none','tbd','needs_verification','confirmed')),
+  status TEXT NOT NULL CHECK (status IN ('active','paused','completed','closed')),
+  pinned_on_now INTEGER NOT NULL CHECK (pinned_on_now IN (0,1)),
+  steps_json TEXT NOT NULL DEFAULT '[]', notes_md TEXT, sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT, changed_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS vessel_deposits (
+  id TEXT PRIMARY KEY, container_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('time','money','milestone','entry')), value_int INTEGER NOT NULL,
+  involvement_mode TEXT NOT NULL CHECK (involvement_mode IN ('solo','ai_assisted','ai_background','na')),
+  source_tag TEXT, note TEXT, occurred_at TEXT NOT NULL, created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL, deleted_at TEXT, changed_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS vessel_capability_checks (
+  id TEXT PRIMARY KEY, container_id TEXT NOT NULL, label TEXT NOT NULL,
+  is_verified INTEGER NOT NULL CHECK (is_verified IN (0,1)),
+  evidence_note TEXT, verified_at TEXT, sort_order INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL, deleted_at TEXT, changed_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS vessel_intel_items (
+  id TEXT PRIMARY KEY, container_id TEXT,
+  kind TEXT NOT NULL CHECK (kind IN ('confirmed_fact','needs_verification','historical_snapshot','expected_uncredited','reference_note')),
+  content TEXT NOT NULL, is_resolved INTEGER NOT NULL CHECK (is_resolved IN (0,1)),
+  reference_date TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT, changed_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS vessel_stage_changes ON vessel_stages(changed_ms);
+CREATE INDEX IF NOT EXISTS vessel_container_changes ON vessel_containers(changed_ms);
+CREATE INDEX IF NOT EXISTS vessel_deposit_changes ON vessel_deposits(changed_ms);
+CREATE INDEX IF NOT EXISTS vessel_check_changes ON vessel_capability_checks(changed_ms);
+CREATE INDEX IF NOT EXISTS vessel_intel_changes ON vessel_intel_items(changed_ms);
