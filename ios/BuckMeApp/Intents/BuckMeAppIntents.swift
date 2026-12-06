@@ -3,8 +3,8 @@ import Foundation
 import SwiftData
 
 struct QuickLogExpenseIntent: AppIntent {
-    static var title: LocalizedStringResource = "记一笔支出"
-    static var description = IntentDescription("把钱包交易的金额、商户或付款截图的识别文字记进账本。没网也能记。")
+    static var title: LocalizedStringResource = "记一笔（自动识别收支）"
+    static var description = IntentDescription("自动识别付款或收款截图里的金额、收支方向与分类。没网也能记。")
     static var openAppWhenRun: Bool = false
 
     @Parameter(title: "金额（元）") var amountYuan: Double?
@@ -16,58 +16,74 @@ struct QuickLogExpenseIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let raw = rawText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let memo = note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let source = raw.isEmpty && amountYuan != nil ? "apple_pay" : "shortcut_ocr"
         let parsed = BuckMeLedgerService.parseQuickLogText(raw.isEmpty ? memo : raw)
-        let structuredPayment = raw.isEmpty && amountYuan != nil
-        let cents: Int64
-        if let amountYuan {
-            guard let amount = Self.cents(from: amountYuan) else {
-                throw $amountYuan.needsValueError("金额得大于零，按元再填一次")
-            }
-            cents = amount
-        } else if !raw.isEmpty, let amount = parsed.amountCents, amount > 0 {
-            cents = amount
-        } else {
-            let entered: Double? = try await $amountYuan.requestValue("这笔花了多少元？")
-            guard let entered, let amount = Self.cents(from: entered) else {
-                throw $amountYuan.needsValueError("金额得大于零，按元再填一次")
-            }
-            cents = amount
-        }
-
+        let requested = categoryName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let container: ModelContainer
         let categories: [BuckMeCategory]
         do {
             container = try LedgerBook.appContainer ?? ModelContainer(for: BuckMeTransaction.self, BuckMeCategory.self)
             BuckMeLedgerService.seedDefaultCategoriesIfNeeded(in: container.mainContext)
             categories = try container.mainContext.fetch(FetchDescriptor<BuckMeCategory>(sortBy: [SortDescriptor(\.sortOrder)]))
-                .filter { !$0.isArchived && $0.kindRaw == "expense" }
+                .filter { !$0.isArchived && ($0.kindRaw == "expense" || $0.kindRaw == "income") }
         } catch { throw QuickLogError.store }
 
-        let requested = categoryName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var ai: GeminiReceiptResult?
+        if !raw.isEmpty && requested.isEmpty && parsed.needsAI && GeminiSettings.shared.isActive {
+            ai = await GeminiClassifier.classify(rawText: raw, categories: categories, timeout: 3.0)
+        }
+        let txType: BuckMeTxType
         let category: BuckMeCategory
         if !requested.isEmpty {
-            guard let match = categories.first(where: { $0.name == requested || $0.id == requested }) else {
-                throw $categoryName.needsValueError("没有这个支出分类，换个名字试试")
+            guard let match = categories.first(where: { $0.id == requested })
+                    ?? categories.first(where: { $0.name == requested && $0.kindRaw == parsed.type.rawValue })
+                    ?? categories.first(where: { $0.name == requested }) else {
+                throw $categoryName.needsValueError("没有这个分类，换个名字试试")
             }
             category = match
+            txType = match.kindRaw == "income" ? .income : .expense
         } else {
-            let inferred = parsed.categoryId == "other_expense" && !memo.isEmpty
-                ? BuckMeLedgerService.parseQuickLogText(memo).categoryId : parsed.categoryId
-            guard let match = categories.first(where: { $0.id == inferred })
-                    ?? categories.first(where: { $0.id == "other_expense" }) ?? categories.first else {
-                throw QuickLogError.noCategories
+            txType = ai?.type ?? parsed.type
+            let fallback = txType == .income ? "other_income" : "other_expense"
+            var inferred = ai?.categoryId ?? parsed.categoryId
+            if ai == nil && inferred == fallback && !raw.isEmpty && !memo.isEmpty {
+                inferred = BuckMeLedgerService.parseQuickLogText(raw + "\n" + memo).categoryId
             }
+            let active = categories.filter { !$0.isArchived && $0.kindRaw == txType.rawValue }
+            guard let match = active.first(where: { $0.id == inferred })
+                    ?? active.first(where: { $0.id == fallback }) ?? active.first else { throw QuickLogError.noCategories }
             category = match
         }
-        // 钱包自动化传结构化金额和商户，操作按钮传付款截图的识别文本。
-        let source = structuredPayment ? "apple_pay" : "shortcut_ocr"
+
+        let cents: Int64
+        if let amountYuan {
+            guard let amount = Self.cents(from: amountYuan) else {
+                throw $amountYuan.needsValueError("金额得大于零，按元再填一次")
+            }
+            cents = amount
+        } else if let amount = parsed.amountCents ?? ai?.amountCents {
+            cents = amount
+        } else {
+            let prompt: IntentDialog = txType == .income ? "这笔收了多少元？" : "这笔花了多少元？"
+            let entered: Double? = try await $amountYuan.requestValue(prompt)
+            guard let entered, let amount = Self.cents(from: entered) else {
+                throw $amountYuan.needsValueError("金额得大于零，按元再填一次")
+            }
+            cents = amount
+        }
+        let merchant = ai.flatMap { $0.merchant.isEmpty ? nil : $0.merchant } ?? parsed.merchant
         do {
-            try LedgerBook.record(.expense, cents: cents, categoryID: category.id,
-                                  note: memo.isEmpty ? parsed.merchant : memo, source: source,
+            try LedgerBook.record(txType, cents: cents, categoryID: category.id,
+                                  note: memo.isEmpty ? merchant : memo, source: source,
                                   in: container.mainContext, sync: false)
         } catch { throw QuickLogError.store }
-        HapticChoreographer.shared.play(.expenseConfirm)
-        return .result(dialog: "buckme · 已记 \(CurrencyFormat.yuan(-cents))（\(category.name)）")
+        if let ai, !ai.merchant.isEmpty, category.id == ai.categoryId,
+           category.id != "other_income", category.id != "other_expense" {
+            MerchantCategoryMemory.learn(merchantOrNote: ai.merchant, categoryId: category.id, type: txType)
+        }
+        HapticChoreographer.shared.play(txType == .income ? .incomeConfirm : .expenseConfirm)
+        let amount = CurrencyFormat.yuan(txType == .income ? cents : -cents, signed: true)
+        return .result(dialog: "buckme · 已记 \(amount)（\(category.name)）")
     }
 
     static func cents(from yuan: Double) -> Int64? {
@@ -87,7 +103,7 @@ private enum QuickLogError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .store: return "这笔没存上，请打开 buckme 看看账本"
-        case .noCategories: return "先在 buckme 的设置里启用一个支出分类"
+        case .noCategories: return "先在 buckme 的分类管理里启用对应的分类"
         }
     }
 }

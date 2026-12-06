@@ -603,7 +603,7 @@ private struct LedgerEditView: View {
                     TextField("备注（选填）", text: $note, axis: .vertical)
                     if let errorMessage { Text(errorMessage).foregroundStyle(BuckMeTheme.danger) }
                 } footer: {
-                    if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && kind == "expense" {
+                    if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (kind == "expense" || kind == "income") {
                         Text("修改分类后，同商户下次截屏记账会自动归入这个分类。")
                     }
                 }
@@ -631,8 +631,9 @@ private struct LedgerEditView: View {
         row.needsSync = true
         do {
             try LedgerBook.save(context)
-            if row.typeRaw == BuckMeTxType.expense.rawValue && categoryID != oldCategoryID && !trimmedNote.isEmpty {
-                MerchantCategoryMemory.learn(merchantOrNote: trimmedNote, categoryId: categoryID)
+            if categoryID != oldCategoryID, !trimmedNote.isEmpty, let type = BuckMeTxType(rawValue: row.typeRaw),
+               type == .expense || type == .income {
+                MerchantCategoryMemory.learn(merchantOrNote: trimmedNote, categoryId: categoryID, type: type)
             }
             dismiss()
         }

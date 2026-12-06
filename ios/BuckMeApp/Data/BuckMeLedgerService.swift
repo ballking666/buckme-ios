@@ -2,6 +2,14 @@ import Foundation
 import SwiftData
 import WidgetKit
 
+struct QuickLogParseResult {
+    let amountCents: Int64?
+    let categoryId: String
+    let merchant: String
+    let type: BuckMeTxType
+    let needsAI: Bool
+}
+
 struct BuckMeStoreStats {
     var todayExpenseCents: Int64 = 0
     var monthExpenseCents: Int64 = 0
@@ -55,16 +63,22 @@ enum MerchantCategoryMemory {
         return cleaned
     }
 
-    static func allMappings() -> [String: String] {
-        defaults.dictionary(forKey: storageKey) as? [String: String] ?? [:]
+    private static func key(for type: BuckMeTxType) -> String {
+        type == .income ? storageKey + ".income" : storageKey
     }
 
-    static var count: Int { allMappings().count }
+    private static func allMappings(for type: BuckMeTxType) -> [String: String] {
+        defaults.dictionary(forKey: key(for: type)) as? [String: String] ?? [:]
+    }
 
-    static func learn(merchantOrNote: String, categoryId: String) {
+    static var count: Int { Set(allMappings(for: .expense).keys).union(allMappings(for: .income).keys).count }
+
+    static func learn(merchantOrNote: String, categoryId: String, type: BuckMeTxType? = nil) {
         let key = normalizedKey(from: merchantOrNote)
         guard !key.isEmpty, !categoryId.isEmpty, categoryId != "vault_transfer" else { return }
-        var map = allMappings()
+        let direction = type ?? (BuckMeCategory.defaultSeeds.contains { $0.id == categoryId && $0.kind == "income" }
+                                 ? .income : .expense)
+        var map = allMappings(for: direction)
         map[key] = categoryId
         if map.count > maxEntries {
             let trimmed = map.keys.sorted().suffix(maxEntries)
@@ -72,11 +86,11 @@ enum MerchantCategoryMemory {
             for k in trimmed { next[k] = map[k] }
             map = next
         }
-        defaults.set(map, forKey: storageKey)
+        defaults.set(map, forKey: Self.key(for: direction))
     }
 
-    static func lookup(merchant: String, rawText: String) -> String? {
-        let map = allMappings()
+    static func lookup(merchant: String, rawText: String, type: BuckMeTxType = .expense) -> String? {
+        let map = allMappings(for: type)
         guard !map.isEmpty else { return nil }
         let mKey = normalizedKey(from: merchant)
         if !mKey.isEmpty, let exact = map[mKey] { return exact }
@@ -90,22 +104,25 @@ enum MerchantCategoryMemory {
 
     static func clear() {
         defaults.removeObject(forKey: storageKey)
+        defaults.removeObject(forKey: key(for: .income))
     }
 }
 
 enum BuckMeLedgerService {
     static func seedDefaultCategoriesIfNeeded(in context: ModelContext) {
         guard let categories = try? context.fetch(FetchDescriptor<BuckMeCategory>()) else { return }
+        let epoch = Date(timeIntervalSince1970: 0)
         let existing = Set(categories.map(\.id))
-        let missing = BuckMeCategory.defaultSeeds.filter { !existing.contains($0.id) }
-        guard !missing.isEmpty else { return }
-        for seed in missing {
-            // Defaults predate every user edit, including an older edit on another device.
-            context.insert(BuckMeCategory(id: seed.id, name: seed.name, icon: seed.icon, kindRaw: seed.kind,
-                                          colorHex: seed.colorHex, sortOrder: seed.sortOrder,
-                                          updatedAt: Date(timeIntervalSince1970: 0)))
+        var changed = false
+        for category in categories {
+            if category.migrateLegacyDefault() { changed = true }
         }
-        try? context.save()
+        for seed in BuckMeCategory.defaultSeeds where !existing.contains(seed.id) {
+            context.insert(BuckMeCategory(id: seed.id, name: seed.name, icon: seed.icon, kindRaw: seed.kind,
+                                          colorHex: seed.colorHex, sortOrder: seed.sortOrder, updatedAt: epoch))
+            changed = true
+        }
+        if changed { try? context.save() }
     }
 
     static func riskProfile(monthExpenseCents: Int64, budgetCents: Int64)
@@ -238,52 +255,94 @@ enum BuckMeLedgerService {
         ])
     ]
 
-    static func parseQuickLogText(_ raw: String) -> (amountCents: Int64?, categoryId: String, merchant: String) {
-        let text = raw.precomposedStringWithCompatibilityMapping.replacingOccurrences(of: "−", with: "-")
-        let number = #"((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{1,2})?)(?![0-9.,/:-])"#
-        let paid = #"(?i:实付(?:款|合计|金额)?|实际(?:支付|付款|扣款|扣费)(?:金额)?|扣费金额|扣款金额|消费金额|amount paid)"#
-        let priceLabel = #"(?i:支付金额|付款金额|交易金额|订单金额|应付金额|账单金额|合计|总计|total)"#
-        let currency = #"(?i:CN¥|¥|￥|CNY|RMB|人民币)"#
-        let prefix = #"\s*[:：]?\s*[-+]?\s*(?:"# + currency + #"\s*)?[-+]?\s*"#
-        let nonPayment = #"(?i:余额|优惠(?:金额)?|立减|折扣|原价|手续费|红包抵扣|积分抵扣|卡号末四位|卡号尾号|订单号|订单编号|交易单号|流水号|商户单号)\s*[:：]?\s*[-+]?\s*(?:"# + currency + #"\s*)?[-+]?\s*[0-9][0-9.,-]*\s*元?"#
-        let paymentText = text.replacingOccurrences(of: nonPayment, with: "\n", options: .regularExpression)
-        let patterns = [
-            paid + prefix + number,
-            priceLabel + prefix + number,
-            #"(?i:支付成功|付款成功|扣费成功|扣款成功|已扣费|已扣款)"# + prefix + number,
-            currency + #"\s*[-+]?\s*"# + number,
-            #"(?<![0-9.,])"# + number + #"\s*元"#,
-            #"(?<![0-9./:-])-\s*"# + number + #"(?![-/:])"#,
-            #"(?<![0-9.,/:-])([0-9]+\.[0-9]{1,2})(?![0-9.,/:-])"#
-        ]
-        func captures(_ pattern: String, in input: String) -> [String] {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-            return regex.matches(in: input, range: NSRange(input.startIndex..., in: input)).compactMap {
-                Range($0.range(at: 1), in: input).map { String(input[$0]) }
-            }
-        }
-        func amount() -> Int64? {
-            for pattern in patterns {
-                let matches = captures(pattern, in: paymentText)
-                guard !matches.isEmpty else { continue }
-                var values = Set<Int64>()
-                for match in matches {
-                    let digits = match.replacingOccurrences(of: ",", with: "")
-                    guard let cents = CalculatorEngine.cents(from: digits[...]), cents > 0 else { return nil }
-                    values.insert(cents)
-                }
-                return values.count == 1 ? values.first : nil
-            }
-            return nil
-        }
+    private static let incomeWords: [(String, [String])] = [
+        ("salary", ["工资", "薪资", "代发工资", "薪酬", "月薪", "实习工资", "劳务报酬"]),
+        ("tutoring_income", ["家教", "课时", "课费", "辅导", "兼职", "副业", "外包", "稿费", "设计费", "接单", "私活", "助教"]),
+        ("bonus", ["奖金", "补贴", "津贴", "奖学金", "助学金", "年终奖", "绩效", "提成", "返现", "奖励"]),
+        ("refund", ["退款", "报销", "退费", "退货", "差价", "原路退回", "赔付", "理赔", "售后"]),
+        ("invest", ["理财", "收益", "利息", "分红", "基金", "股票", "余额宝", "零钱通", "朝朝宝", "国债", "定期"]),
+        ("secondhand", ["闲鱼", "转转", "爱回收", "拍拍", "回收", "闲置", "二手", "出闲置"]),
+        // A receipt can mention both the transfer channel and what the money was for.
+        ("redpacket", ["红包", "收到转账", "微信转账", "支付宝转账", "转账", "压岁钱", "零钱收款", "群收款"])
+    ]
 
-        let merchantLabel = #"(?i:收款商户|扣费商户|消费商户|商户(?:全称|名称|简称)?|商家(?:名称)?|服务商|门店(?:名称)?|收款[方人]|交易对方|对方名称|商品(?:名称|说明)?|merchant)"#
-        let explicit = captures(merchantLabel + #"\s*[:：]?\s*([^\r\n]+)"#, in: text).first
+    private static let paid = #"(?i:实付(?:款|合计)?(?:金额)?|实际(?:支付|付款|扣款|扣费)(?:金额)?|扣费金额|扣款金额|消费金额|支出金额|收款金额|入账金额|到账金额|退款金额|转入金额|收入金额|amount paid)"#
+    private static let priceLabel = #"(?i:支付金额|付款金额|交易金额|订单金额|应付金额|账单金额|合计|总计|total)"#
+    private static let debit = #"支付成功|付款成功|扣费成功|扣款成功|已扣费|已扣款|通过.{0,12}扣款"#
+    private static let credit = #"收款成功|已收款|已存入零钱|转入零钱|退款到账|退款成功|到账成功|收到转账"#
+    private static let action = "(?:\(debit)|\(credit))"
+    private static let currency = #"(?i:CN¥|¥|￥|CNY|RMB|人民币)"#
+    private static let excludedFields: NSRegularExpression = {
+        let prices = #"余额(?!宝|\h*(?:扣款|支付|付款))|优惠(?:金额)?|立减|折扣|原价|手续费|红包抵扣|积分抵扣"#
+        let details = #"卡号末四位|卡号尾号|订单号|订单编号|交易单号|流水号|商户单号|乘车路线|路线|车次|班次|座位号|取餐号|排队号|桌号|版本(?:号)?|(?i:\bversion\b)"#
+        let separator = #"\h*[:：]?\h*(?:\R\h*)?"#
+        let value = "[-+]?\\h*(?:\(currency)\\s*)?[-+]?\\h*[0-9][0-9.,]*(?:\\h*[元折%])?"
+        let fieldText = "(?:(?!\(paid)|\(priceLabel)|\(action))[^\\r\\n])*"
+        // A numeric discount can share its line with the actual charge. Routes and IDs can contain several numbers.
+        return try! NSRegularExpression(pattern: "(?:\(prices))\(separator)(?:\(value)|\(fieldText))|(?:\(details))\(separator)\(fieldText)")
+    }()
+
+    private static let amountPatterns: [NSRegularExpression] = {
+        let whole = #"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"#
+        let end = #"(?![0-9.,/:-]|\h*(?:号|线|站|路|楼|层|栋|室|座|期|次|天|周|月|年|时|分|秒|人|件|份|杯|个|折|%|％|公里|米|(?i:km)|元\h*[/每]))"#
+        let number = "(\(whole)" + #"(?:\.[0-9]{1,2})?)"# + end
+        let decimal = "(\(whole)" + #"\.[0-9]{2})"# + end
+        let labelPrefix = #"\s*[:：]?\s*[-+]?\s*"#
+        let optionalCurrency = "(?:\(currency)\\s*)?[-+]?\\h*"
+        let ocrY = #"Y(?=\h*[-+]?\h*"# + whole + #"\.[0-9]{2})"#
+        let signed = #"(?<![^\s:：])[-+]\h*"#
+        let start = #"(?<![a-zA-Z0-9.,/-])(?<![0-9]:)"#
+        return [
+            paid + labelPrefix + optionalCurrency + number,
+            priceLabel + labelPrefix + optionalCurrency + number,
+            action + labelPrefix + "(?:(?:\(currency)|\(ocrY))\\s*)?[-+]?\\h*" + number,
+            #"[-+]?\h*"# + currency + #"\s*[-+]?\h*"# + number,
+            start + #"[-+]?\h*"# + number + #"\h*元(?!\h*[/每])"#,
+            #"(?m)^[ \t]*(?:[¥￥Y][ \t]*)?[-+]?[ \t]*"# + decimal + #"[ \t]*$"#,
+            signed + "(\(whole)" + #"\.[0-9]{1,2})"# + end,
+            start + decimal,
+            signed + "(\(whole))" + end
+        ].map { try! NSRegularExpression(pattern: $0) }
+    }()
+
+    private static func primaryAmount(in text: String) -> (cents: Int64?, hasPlus: Bool) {
+        let payment = excludedFields.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
+                                                              withTemplate: "\n")
+        let range = NSRange(payment.startIndex..., in: payment)
+        for pattern in amountPatterns {
+            var amount: Int64?
+            var hasPlus = false
+            for match in pattern.matches(in: payment, range: range) {
+                guard let digits = Range(match.range(at: 1), in: payment),
+                      let full = Range(match.range, in: payment) else { continue }
+                let clean = payment[digits].replacingOccurrences(of: ",", with: "")
+                guard let cents = CalculatorEngine.cents(from: clean[...]), cents > 0,
+                      amount == nil || amount == cents else { return (nil, false) }
+                amount = cents
+                hasPlus = hasPlus || payment[full.lowerBound..<digits.lowerBound].contains("+")
+            }
+            if let amount { return (amount, hasPlus) }
+        }
+        return (nil, false)
+    }
+
+    static func parseQuickLogText(_ raw: String) -> QuickLogParseResult {
+        let text = raw.precomposedStringWithCompatibilityMapping.replacingOccurrences(of: "−", with: "-")
+        let amount = primaryAmount(in: text)
+        let expense = debit + #"|扣费凭证|微信代扣|免密支付|实付|应付金额|扣费项目|支出金额|向.+付款"#
+        let income = credit + #"|二维码收款|对方已转账|来自.+的转账|收款到账|到账通知|原路退回|收到红包|领取了.+红包|红包已存入|工资发放|薪资发放|代发工资|报销到账|奖金发放|分红到账|收益到账|收款金额|入账金额|到账金额|转入金额|收入金额"#
+        let isIncome = text.range(of: expense, options: .regularExpression) == nil
+            && (amount.hasPlus || text.range(of: income, options: .regularExpression) != nil)
+        let type: BuckMeTxType = isIncome ? .income : .expense
+
+        let merchantLabel = #"(?i:收款商户|扣费商户|消费商户|扣费项目|商户(?!单号)(?:全称|名称|简称)?|商家(?:名称)?|服务商|门店(?:名称)?|收款[方人]|交易对方|对方名称|商品(?:名称|说明)?|merchant)"#
+        let explicit = text.range(of: merchantLabel + #"\s*[:：]?\s*"#, options: .regularExpression)
+            .map { String(text[$0.upperBound...].prefix(while: { !$0.isNewline })) }
         func candidates(in input: String) -> [String] {
             let separators = [
                 #"(?i:微信支付分|微信支付|微信收款|支付宝(?:支付)?|apple\s*pay|wechat\s*pay|alipay|财付通|支付成功|付款成功|扣费成功|扣款成功|交易成功|交易详情|账单详情|扣费凭证|交易完成|已完成)"#,
                 #"(?:支付方式|付款方式|扣费方式|付款账户|交易时间|支付时间|扣费时间|下单时间|商户单号|订单号|交易单号|订单编号|流水号|银行卡|付款卡号|卡号末四位|当前状态|余额|优惠)[^\r\n]*"#,
-                paid, priceLabel, merchantLabel, #"交易说明"#,
+                paid, priceLabel, action, merchantLabel, #"交易说明"#,
                 #"(?<![0-9])(?:[0-9]{4}[-/.年][0-9]{1,2}[-/.月][0-9]{1,2}日?|[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)(?![0-9])"#,
                 #"(?i:[-+]?\s*(?:CN¥|¥|￥|CNY|RMB|人民币)\s*[-+]?\s*[0-9][0-9.,]*|[-+]\s*[0-9][0-9.,]*|[0-9][0-9.,]*\s*元|[0-9]+\.[0-9]{1,2})"#
             ]
@@ -295,20 +354,20 @@ enum BuckMeLedgerService {
         }
         func categoryByRules(for candidate: String) -> String? {
             let lower = candidate.lowercased()
-            return categoryWords.first { $0.1.contains(where: lower.contains) }?.0
+            return (isIncome ? incomeWords : categoryWords).first { $0.1.contains(where: lower.contains) }?.0
         }
         let choices = candidates(in: text)
         let merchant = explicit.flatMap { candidates(in: $0).first }
-            ?? choices.first(where: { MerchantCategoryMemory.lookup(merchant: $0, rawText: "") != nil })
+            ?? choices.first(where: { MerchantCategoryMemory.lookup(merchant: $0, rawText: "", type: type) != nil })
             ?? choices.first(where: { categoryByRules(for: $0) != nil })
             ?? choices.first ?? ""
-        // Layer 1: Personal learned merchant memory wins first.
-        // Layer 2: 150+ prioritized Chinese retail/vending/subscription/brand ontology.
-        let resolvedCategory = MerchantCategoryMemory.lookup(merchant: merchant, rawText: text)
-            ?? categoryByRules(for: merchant)
-            ?? categoryByRules(for: text)
-            ?? "other_expense"
-        return (amount(), resolvedCategory, merchant)
+        let fallback = isIncome ? "other_income" : "other_expense"
+        let byRules = isIncome ? categoryByRules(for: text) : (categoryByRules(for: merchant) ?? categoryByRules(for: text))
+        let category = MerchantCategoryMemory.lookup(merchant: merchant, rawText: text, type: type) ?? byRules ?? fallback
+        let uncertain = amount.cents == nil || category == "other_expense" || category == "other_income"
+        let needsAI = uncertain && text.rangeOfCharacter(from: .alphanumerics) != nil
+        return QuickLogParseResult(amountCents: amount.cents, categoryId: category, merchant: merchant,
+                                   type: type, needsAI: needsAI)
     }
 
     static func exportCSV(transactions: [BuckMeTransaction], categories: [BuckMeCategory]) -> String {

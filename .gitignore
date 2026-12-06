@@ -8,3 +8,4 @@ ios/build/
 .env*
 .dev.vars*
 *.mobiledevicepairing
+wrangler.local.toml

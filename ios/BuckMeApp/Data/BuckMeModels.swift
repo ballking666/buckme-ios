@@ -52,10 +52,33 @@ enum BuckMeTxType: String, Codable, CaseIterable {
         ("study", "学习办公", "book.fill", "expense", "#4B7F83", 9),
         ("medical", "医疗", "cross.case.fill", "expense", "#B34459", 10),
         ("other_expense", "其他支出", "ellipsis.circle.fill", "expense", "#7A7485", 11),
-        ("tutoring_income", "家教收入", "graduationcap.fill", "income", "#1F8A5B", 12),
-        ("other_income", "其他收入", "banknote.fill", "income", "#357D72", 13),
-        ("vault_transfer", "锁进金库", "lock.fill", "vault", "#6228BA", 14)
+        ("salary", "工资薪酬", "building.columns.fill", "income", "#1C7C54", 12),
+        ("tutoring_income", "兼职收入", "briefcase.fill", "income", "#2B9348", 13),
+        ("bonus", "奖金补贴", "sparkles", "income", "#C88A1E", 14),
+        ("refund", "退款报销", "arrow.uturn.backward.circle.fill", "income", "#2A7B9B", 15),
+        ("invest", "理财收益", "chart.line.uptrend.xyaxis", "income", "#5B5EA6", 16),
+        ("redpacket", "红包转账", "envelope.open.fill", "income", "#C94A5A", 17),
+        ("secondhand", "闲置回血", "shippingbox.fill", "income", "#9E6B43", 18),
+        ("other_income", "其他收入", "banknote.fill", "income", "#357D72", 19),
+        ("vault_transfer", "锁进金库", "lock.fill", "vault", "#6228BA", 20)
     ]
+
+    @discardableResult
+    func migrateLegacyDefault() -> Bool {
+        guard updatedAt == Date(timeIntervalSince1970: 0),
+              let seed = Self.defaultSeeds.first(where: { $0.id == id }) else { return false }
+        switch id {
+        case "tutoring_income" where name == "家教收入":
+            name = seed.name
+            icon = seed.icon
+            colorHex = seed.colorHex
+        case "other_income", "vault_transfer":
+            guard sortOrder < seed.sortOrder else { return false }
+        default: return false
+        }
+        sortOrder = seed.sortOrder
+        return true
+    }
 }
 
 @Model final class BuckMeTransaction {

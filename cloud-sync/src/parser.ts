@@ -11,28 +11,40 @@ export function yuanToCents(value: unknown): number | null {
   return Number.isSafeInteger(cents) && cents > 0 ? cents : null;
 }
 
-const price = String.raw`((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?![\d.,])`;
-const currency = String.raw`(?:CN¥|CNY|RMB|人民币|¥)`;
-const beforePrice = String.raw`\s*(?:\((?:元|人民币|人民币元|CNY)\))?\s*:?\s*[-−]?\s*(?:${currency}\s*)?[-−]?\s*`;
-const nonPayment = /(?:余额|优惠(?:金额)?|折扣|立减|原价|红包抵扣|手续费)\s*[:]?\s*[-−]?\s*$/;
+const currency = /(?:CN¥|CNY|RMB|人民币|¥)/i.source;
+const price = /((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?![\d.,:/-]|[ \t]*[号线站路楼层栋室座期次天周月年人件份杯个折%])/.source;
+const beforePrice = String.raw`\s*(?:\((?:元|人民币|人民币元|CNY)\))?\s*:?\s*[-+−]?\s*(?:${currency}\s*)?[-+−]?\s*`;
+const paidLabel = /实际(?:支付|付款)(?:金额)?|实付(?:合计|款?(?:金额)?)/;
+const amountLabel = /支付金额|付款金额|交易金额|扣款金额|收款金额|入账金额|到账金额|退款金额|合计/;
+const expenseMarker = /扣费凭证|通过.{0,12}扣款|支付成功|付款成功|扣费成功|扣款成功|实付|免密支付|扣费项目/;
+const incomeMarker = /收款成功|已收款|收到转账|已存入零钱|转入零钱|退款到账|退款成功|原路退回|到账通知|收到红包|工资发放|代发工资|报销到账|奖金发放|收益到账|收款金额|入账金额|到账金额/;
+const positiveMarker = new RegExp(String.raw`\+\s*(?:${currency}|${price})`, "i");
+const metadataLabel = /乘车路线|路线|乘车时间|车次|班次|座位号|取餐号|余额|优惠|立减|折扣|原价|红包抵扣|手续费|订单(?:编)?号|交易单号|流水号|卡号(?:尾号|末四位)?|尾号|末四位/;
+// OCR may put a field's value on the next line, or put the next payment field on the same line.
+const metadataField = new RegExp(
+  String.raw`(?:${metadataLabel.source})(?:金额)?[ \t]*(?:\(元\))?[ \t]*:?[ \t]*(?:\n[ \t]*)?(?:${currency}[ \t]*\n[ \t]*)?[^\n]*?` +
+  String.raw`(?=\n|$|${paidLabel.source}|${amountLabel.source}|${expenseMarker.source}|${incomeMarker.source})`, "gi",
+);
+
+const amountPatterns = [
+  new RegExp(String.raw`(?:${paidLabel.source})${beforePrice}${price}`, "gi"),
+  new RegExp(String.raw`(?:${amountLabel.source})${beforePrice}${price}`, "gi"),
+  new RegExp(String.raw`${currency}\s*[-+−]?\s*${price}|(?<![\d.,])${price}\s*元`, "gi"),
+  new RegExp(String.raw`(?:${expenseMarker.source}|${incomeMarker.source}|交易成功)${beforePrice}${price}`, "gi"),
+  new RegExp(String.raw`\+\s*${price}`, "g"),
+  /^[ \t]*(?:Y[ \t]*)?[-+−]?[ \t]*(\d+\.\d{2})[ \t]*$/gim,
+];
+
+export function unsupportedReceipt(text: string): boolean {
+  return /(?:支付|付款|交易)(?:失败|已取消|已关闭)|等待付款|待付款/.test(text)
+    || /\b(?:USD|HKD|JPY|EUR|GBP|SGD|AUD|CAD|TWD|KRW)\b|[$€£₩]|美元|港[元币]|日[元圆]|欧元|英镑|新台币/i.test(text);
+}
 
 function receiptAmount(text: string): number | null {
-  if (/(?:支付|付款|交易)(?:失败|已取消|已关闭)|等待付款|待付款/.test(text)) return null;
-  if (/\b(?:USD|HKD|JPY|EUR|GBP|SGD|AUD|CAD|TWD|KRW)\b|[$€£₩]|美元|港[元币]|日[元圆]|欧元|英镑|新台币/i.test(text)) return null;
-  const patterns = [
-    new RegExp(String.raw`(?:实际支付|实际付款|实付款?(?:金额)?|实付合计)${beforePrice}${price}`, "gi"),
-    new RegExp(String.raw`(?:支付金额|付款金额|交易金额|扣款金额|合计)${beforePrice}${price}`, "gi"),
-    new RegExp(String.raw`${currency}\s*[-−]?\s*${price}|(?<![\d.,])${price}\s*元`, "gi"),
-    /(?:付款成功|支付成功|交易成功)\s*:?\s*[-−]?(\d+\.\d{2})(?![\d.,])/g,
-  ];
-  if (/支付|交易|付款|扣款|Apple Pay|Wallet/i.test(text)) {
-    // 有些交易详情只在单独一行显示带两位小数的金额。
-    patterns.push(/^[ \t]*[-−]?(\d+\.\d{2})[ \t]*$/gm);
-  }
-  for (const pattern of patterns) {
+  if (unsupportedReceipt(text)) return null;
+  for (const pattern of amountPatterns) {
     const candidates = new Set<number>();
     for (const match of text.matchAll(pattern)) {
-      if (nonPayment.test(text.slice(Math.max(0, match.index - 48), match.index))) continue;
       const cents = yuanToCents(match[1] ?? match[2]);
       if (cents === null) return null;
       candidates.add(cents);
@@ -45,24 +57,40 @@ function receiptAmount(text: string): number | null {
 
 export function parseReceipt(raw: string) {
   const text = raw.normalize("NFKC").replace(/\r\n?/g, "\n");
-  const merchant = /(?:商户全称|商户名称|商家名称|收款方|收款商户|商户|商家|Merchant)\s*[:：]?\s*([^\n¥:]{1,80})/i
-    .exec(text)?.[1].split(/\s+(?:实付|付款|交易|订单|支付|CNY|RMB)/i)[0].trim() ?? "";
-  return { amountCents: receiptAmount(text), merchant };
+  const payment = text.replace(metadataField, "\n");
+  const incoming = !expenseMarker.test(text) && (incomeMarker.test(text) || positiveMarker.test(payment));
+  const type: "income" | "expense" = incoming ? "income" : "expense";
+  const merchant = /(?:商户全称|商户名称|商家名称|收款方|收款商户|商户|商家|Merchant|扣费项目)\s*:?\s*([^\n¥:]{1,80})/i
+    .exec(text)?.[1].split(/\s+(?:实付|付款|交易|订单|支付|乘车路线|路线|CNY|RMB)/i)[0].trim() ?? "";
+  return { type, amountCents: receiptAmount(payment), merchant };
 }
 
 const expenseCategories: [RegExp, string][] = [
+  [/自动售货|售货柜|先购后付|先享后付|便利店|全家|罗森|7-11|零食|饮料/i, "snacks"],
   [/咖啡|奶茶|拿铁|瑞幸|星巴克|蜜雪|喜茶|茶百道|霸王茶姬|古茗|奈雪|coffee|luckin|starbucks/i, "coffee"],
-  [/餐|饭|食堂|面馆|外卖|美团|饿了么|麦当劳|肯德基|汉堡|火锅|小吃|披萨/i, "food"],
-  [/地铁|公交|打车|滴滴|铁路|火车|停车|加油|交通|出行|打的/i, "transport"],
-  [/药房|药店|医院|诊所|医疗/i, "medical"],
-  [/书店|文具|学习|办公|教材|课程/i, "study"],
-  [/电影|影院|游戏|娱乐|KTV/i, "fun"],
-  [/超市|便利店|日用|水电|全家|罗森/i, "daily"],
-  [/购物|淘宝|京东|商场|拼多多|百货/i, "shopping"],
+  [/\bapple\b(?!\s*pay\b)|iCloud|App\s*Store|OpenAI|ChatGPT|Claude|GitHub|会员|续费|话费/i, "digital"],
+  [/红包|请客|礼物|鲜花|聚餐|转账/, "social"],
+  [/地铁|公交|打车|滴滴|铁路|火车|停车|加油|交通|出行|打的/, "transport"],
+  [/餐|饭|食堂|面馆|外卖|美团|饿了么|麦当劳|肯德基|汉堡|火锅|小吃|披萨/, "food"],
+  [/药房|药店|医院|诊所|医疗/, "medical"],
+  [/书店|文具|学习|办公|教材|课程|打印/, "study"],
+  [/电影|影院|游戏|娱乐|演出|KTV/i, "fun"],
+  [/超市|日用|水电/, "daily"],
+  [/购物|淘宝|天猫|京东|商场|拼多多|百货/, "shopping"],
+];
+
+const incomeCategories: [RegExp, string][] = [
+  [/退款|报销|退费|原路退回/, "refund"],
+  [/兼职|家教|课时|课费|辅导|劳务|稿费|外快|tutoring/i, "tutoring_income"],
+  [/奖金|补贴|津贴|年终奖|补助|绩效奖/, "bonus"],
+  [/工资|薪酬|薪资|薪水|发薪/, "salary"],
+  [/理财|收益|利息|分红|股息|基金|股票/, "invest"],
+  [/闲鱼|闲置|二手|转转/, "secondhand"],
+  [/红包|转账|汇款|压岁钱/, "redpacket"],
 ];
 
 export function inferCategory(type: BuckMeTxType, text: string): string {
   if (type === "vault_in" || type === "vault_out") return "vault_transfer";
-  if (type === "income") return /家教|课时|辅导|tutoring/i.test(text) ? "tutoring_income" : "other_income";
-  return expenseCategories.find(([pattern]) => pattern.test(text))?.[1] ?? "other_expense";
+  const rules = type === "income" ? incomeCategories : expenseCategories;
+  return rules.find(([pattern]) => pattern.test(text))?.[1] ?? (type === "income" ? "other_income" : "other_expense");
 }

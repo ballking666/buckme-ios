@@ -128,6 +128,8 @@ struct CategoryDTO: Codable, Equatable {
         row.isArchived = isArchived
         row.updatedAt = updatedAt
         row.syncedAt = updatedAt
+        // Older sync servers may still send the original epoch-zero defaults.
+        row.migrateLegacyDefault()
     }
 }
 
@@ -222,7 +224,7 @@ private enum SyncFailure: LocalizedError {
     }
 }
 
-private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
+final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         let original = task.originalRequest?.url, next = request.url
@@ -240,6 +242,7 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
     }
     @Published var isSyncing = false
     @Published var lastStatusMessage = "就绪"
+    @Published private(set) var lastConnectionSucceeded: Bool?
 
     private static let configKey = "buckme.sync.config"
     private let session: URLSession
@@ -255,13 +258,15 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
         settings.requestCachePolicy = .reloadIgnoringLocalCacheData
         settings.httpShouldSetCookies = false
         settings.timeoutIntervalForRequest = 20
-        session = URLSession(configuration: settings, delegate: SyncRedirects(), delegateQueue: nil)
+        session = URLSession(configuration: settings, delegate: SameOriginRedirects(), delegateQueue: nil)
+        if config.lastSyncAt != nil { lastConnectionSucceeded = true }
     }
 
     func saveToken(_ token: String) {
         do {
             try KeychainStore.write(token.trimmingCharacters(in: .whitespacesAndNewlines), account: account)
             connectionVersion += 1
+            lastConnectionSucceeded = nil
         } catch { lastStatusMessage = error.localizedDescription }
     }
 
@@ -288,6 +293,7 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
             }
         }
         connectionVersion += 1
+        lastConnectionSucceeded = nil
         var next = SyncConfig()
         next.baseURLString = address
         next.monthlyBudgetCents = config.monthlyBudgetCents
@@ -376,16 +382,19 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
     }
 
     func testConnection() async -> Result<String, Error> {
+        let version = connectionVersion
         do {
             guard let base = Self.baseURL(config.baseURLString) else { throw SyncFailure.address }
-            let version = connectionVersion
             let data = try await request("pull", base: base, token: KeychainStore.read(account: account), since: config.lastSyncAt)
             guard version == connectionVersion else { throw SyncFailure.credentialsChanged }
             let reply = try SyncWire.decode(PullReply.self, from: data)
             guard reply.ok, SyncWire.date(reply.serverTime) != nil else { throw SyncFailure.response }
+            lastConnectionSucceeded = true
             return .success("连接正常。")
-        } catch is DecodingError { return .failure(SyncFailure.response) }
-        catch { return .failure(error) }
+        } catch {
+            if version == connectionVersion { lastConnectionSucceeded = false }
+            return .failure(error is DecodingError ? SyncFailure.response : error)
+        }
     }
 
     func syncNow(context: ModelContext) async -> Bool {
@@ -398,6 +407,7 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
             var success: Bool
             repeat {
                 syncAgain = false
+                let version = connectionVersion
                 do {
                     let pending = try await syncOnce(context: context)
                     lastStatusMessage = pending ? "已拉取远端更新，本地尚有记录待上传" : "同步完成"
@@ -408,6 +418,7 @@ private final class SyncRedirects: NSObject, URLSessionTaskDelegate {
                     else { lastStatusMessage = "同步失败，请稍后再试。" }
                     success = false
                 }
+                if version == connectionVersion { lastConnectionSucceeded = success }
             } while syncAgain
             activeSync = nil
             isSyncing = false

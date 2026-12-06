@@ -58,6 +58,7 @@ final class BuckMeCoreTests: XCTestCase {
     func testWeChatReceiptRecognizesCoffeeAndIgnoresOrderNumber() {
         let receipt = "微信支付\n支付成功\n￥9.90\n收款方：瑞幸咖啡\n交易单号：4200000000000012"
         let result = BuckMeLedgerService.parseQuickLogText(receipt)
+        XCTAssertEqual(result.type, .expense)
         XCTAssertEqual(result.amountCents, 990)
         XCTAssertEqual(result.categoryId, "coffee")
         XCTAssertEqual(result.merchant, "瑞幸咖啡")
@@ -85,12 +86,160 @@ final class BuckMeCoreTests: XCTestCase {
         XCTAssertEqual(result.categoryId, "other_expense")
     }
 
+    func testChengduMetroFareSurvivesMissingOrSplitCurrencySymbol() {
+        for price in ["¥ 4.00", "¥\n4.00", "Y 4.00", "4.00"] {
+            let receipt = """
+            扣费凭证
+            通过零钱扣款
+            \(price)
+            扣费项目 成都地铁免密支付（乘车码）
+            乘车路线 4号线成都西站-8号线净居寺
+            乘车时间 2026-12-05 07:29:49
+            备注 你在成都地铁的账号成都地铁微信代扣扣费成功，你可以点击消息管理你的扣费项目
+            """
+            let parsed = BuckMeLedgerService.parseQuickLogText(receipt)
+            XCTAssertEqual(parsed.amountCents, 400, price)
+            XCTAssertEqual(parsed.type, .expense, price)
+            XCTAssertEqual(parsed.categoryId, "transport", price)
+            XCTAssertEqual(parsed.merchant, "成都地铁免密支付(乘车码)", price)
+            XCTAssertFalse(parsed.needsAI, price)
+        }
+    }
+
+    func testIncomeScreenshotsUseThePurposeOfThePayment() {
+        let examples: [(String, Int64, String)] = [
+            ("微信红包\n已存入零钱\n+¥88.00", 8_800, "redpacket"),
+            ("收到转账\n¥500.00\n兼职结算", 50_000, "tutoring_income"),
+            ("支付宝\n退款成功\n原路退回\n¥39.90", 3_990, "refund"),
+            ("代发工资\n入账金额 ¥8500.00", 850_000, "salary"),
+            ("闲鱼\n收款成功\n¥120.00", 12_000, "secondhand"),
+            ("奖学金\n到账通知\n+ 300.00", 30_000, "bonus"),
+            ("余额宝\n收益到账\n+¥0.18", 18, "invest"),
+            ("+ 120.00", 12_000, "other_income")
+        ]
+        for (receipt, cents, category) in examples {
+            let parsed = BuckMeLedgerService.parseQuickLogText(receipt)
+            XCTAssertEqual(parsed.type, .income, receipt)
+            XCTAssertEqual(parsed.amountCents, cents, receipt)
+            XCTAssertEqual(parsed.categoryId, category, receipt)
+            XCTAssertEqual(parsed.needsAI, category == "other_income", receipt)
+        }
+    }
+
+    func testOnlyThePrimaryAmountSignDeterminesDirectionWithoutAStatus() {
+        XCTAssertEqual(BuckMeLedgerService.parseQuickLogText("安安\n+¥50.00").type, .income)
+        for label in ["收款方", "收款人", "收款商户"] {
+            let raw = "\(label)：瑞幸咖啡\n支付成功 ¥9.90\n余额 +¥80.00"
+            let parsed = BuckMeLedgerService.parseQuickLogText(raw)
+            XCTAssertEqual(parsed.type, .expense)
+            XCTAssertEqual(parsed.categoryId, "coffee")
+            XCTAssertEqual(parsed.amountCents, 990)
+        }
+        XCTAssertEqual(BuckMeLedgerService.parseQuickLogText("支付成功 +¥9.90").type, .expense)
+        XCTAssertEqual(BuckMeLedgerService.parseQuickLogText("交易金额 ¥9.90\n余额 +¥80.00").type, .expense)
+    }
+
+    func testAmountPriorityAndExcludedReceiptFields() {
+        let examples: [(String, Int64?)] = [
+            ("订单金额 ¥99.90 优惠金额 ¥30.00 实付 ¥69.90", 6_990),
+            ("优惠 ¥1.00  ¥4.00", 400),
+            ("通过余额扣款 ¥4.00", 400),
+            ("小计：4元", 400), ("本次金额：4.00", 400),
+            ("支付成功 ¥8.00\n交易金额 ¥4.00", 400),
+            ("¥9.99\n收款成功 Y 4.00", 400),
+            ("¥3.00\n99.00元", 300),
+            ("10.00\n20.00元", 2_000),
+            ("-8.5 项目\n4.00", 400),
+            ("应收：-8.5\n商品 4.00", 850),
+            ("车站-8\n商品 4.00\n-9", 400),
+            ("-12", 1_200), ("小计：+15", 1_500),
+            ("桌号\n-8\n4.00", 400),
+            ("乘车路线 西站-8号线\n流水号 CD-2026.12\n实付 4.00", 400),
+            ("¥12.00元/小时\n费率 3.00%\n里程 4.00km\n站-8", nil),
+            ("排队号 A-8\n版本 v1.23\n2026.12.05 07:29:49", nil),
+            ("¥8.00\n¥9.00", nil)
+        ]
+        for (input, expected) in examples {
+            XCTAssertEqual(BuckMeLedgerService.parseQuickLogText(input).amountCents, expected, input)
+        }
+        for field in ["余额", "优惠", "优惠金额", "立减", "折扣", "原价", "手续费", "红包抵扣", "积分抵扣",
+                      "卡号末四位", "卡号尾号", "订单号", "订单编号", "交易单号", "流水号", "商户单号",
+                      "乘车路线", "路线", "车次", "班次", "座位号", "取餐号", "排队号", "桌号"] {
+            XCTAssertEqual(BuckMeLedgerService.parseQuickLogText("\(field)：\n¥99.00\n4.00").amountCents, 400, field)
+        }
+        for unit in ["号", "线", "站", "路", "楼", "层", "栋", "室", "座", "期", "次", "天", "周", "月",
+                     "年", "时", "分", "秒", "人", "件", "份", "杯", "个", "折", "%", "％", "公里", "米", "km"] {
+            XCTAssertNil(BuckMeLedgerService.parseQuickLogText("实付 ¥18.50\(unit)\n-8\(unit)").amountCents, unit)
+        }
+        XCTAssertTrue(BuckMeLedgerService.parseQuickLogText("成都地铁").needsAI)
+        XCTAssertFalse(BuckMeLedgerService.parseQuickLogText(" \n· ").needsAI)
+    }
+
     func testStructuredShortcutRoundsToCentsAndRejectsInvalidAmounts() {
         XCTAssertEqual(QuickLogExpenseIntent.cents(from: 9.9), 990)
         XCTAssertEqual(QuickLogExpenseIntent.cents(from: 1.005), 101)
         for invalid in [0, -1, 0.001, .nan, .infinity, Double.greatestFiniteMagnitude] {
             XCTAssertNil(QuickLogExpenseIntent.cents(from: invalid))
         }
+    }
+
+    func testGeminiRequestUsesHeaderAuthenticationAndJSONOutput() throws {
+        for model in GeminiModel.allCases {
+            let key = "fixture-key"
+            let raw = "商户 山间小店\n支付成功 ¥9.90"
+            let request = try GeminiClassifier.buildRequest(apiKey: key, model: model, rawText: raw,
+                                                           categories: [("coffee", "奶茶咖啡", "expense")])
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.absoluteString, "https://generativelanguage.googleapis.com/v1beta/models/\(model.rawValue):generateContent")
+            XCTAssertNil(url.query)
+            XCTAssertFalse(url.absoluteString.contains(key))
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "x-goog-api-key"), key)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+            XCTAssertEqual(request.timeoutInterval, 3)
+            let data = try XCTUnwrap(request.httpBody)
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(key))
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let config = try XCTUnwrap(body["generationConfig"] as? [String: Any])
+            XCTAssertEqual(config["responseMimeType"] as? String, "application/json")
+            XCTAssertEqual(config["temperature"] as? Double, 0.1)
+            XCTAssertEqual(config["maxOutputTokens"] as? Int, 512)
+            let content = try XCTUnwrap((body["contents"] as? [[String: Any]])?.first)
+            XCTAssertEqual((content["parts"] as? [[String: String]])?.first?["text"], raw)
+        }
+        XCTAssertEqual(try GeminiClassifier.buildRequest(apiKey: "test", model: .flashLite, rawText: "",
+                                                         categories: [], timeout: 8).timeoutInterval, 8)
+    }
+
+    func testGeminiAcceptsJSONAndFencesAndValidatesReceiptFields() throws {
+        func parse(_ text: String) throws -> GeminiReceiptResult? {
+            let data = try JSONSerialization.data(withJSONObject: ["candidates": [["content": ["parts": [["text": text]]]]]])
+            return GeminiClassifier.parseResponse(data: data, allowedCategories: [("coffee", "expense"), ("salary", "income")])
+        }
+        let json = #"{"type":"income","amount_cents":850000,"category_id":"salary","merchant":"  工作室  "}"#
+        let expected = GeminiReceiptResult(type: .income, amountCents: 850_000, categoryId: "salary", merchant: "工作室")
+        for text in [json, " ```json\n\(json)\n``` ", "```\n\(json)\n```"] {
+            XCTAssertEqual(try parse(text), expected)
+        }
+        let withThought = try JSONSerialization.data(withJSONObject: [
+            "candidates": [["content": ["parts": [["thought": true, "text": "reasoning..."], ["text": json]]]]]
+        ])
+        XCTAssertEqual(GeminiClassifier.parseResponse(data: withThought,
+                                                      allowedCategories: [("coffee", "expense"), ("salary", "income")]),
+                       expected)
+        let long = String(repeating: "店", count: 45)
+        let unknown = try XCTUnwrap(parse(#"{"type":"expense","amount_cents":null,"category_id":"coffee","merchant":"\#(long)"}"#))
+        XCTAssertNil(unknown.amountCents)
+        XCTAssertEqual(unknown.merchant, String(long.prefix(40)))
+        for cents in ["0", "-1", "100000000", "5.5", "true", "\"100\""] {
+            XCTAssertNil(try parse(json.replacingOccurrences(of: "850000", with: cents)), cents)
+        }
+        for (from, to) in [("salary", "missing"), ("salary", "coffee"), ("income", "vault_in"),
+                           ("income", "unknown"), ("\"amount_cents\":850000,", "")] {
+            XCTAssertNil(try parse(json.replacingOccurrences(of: from, with: to)), to)
+        }
+        XCTAssertNil(try parse("识别失败"))
+        XCTAssertNil(GeminiClassifier.parseResponse(data: Data(#"{"candidates":[]}"#.utf8), allowedCategories: []))
     }
 
     func testEditableAmountsRejectFractionsOfACentAndKeepZeroBudget() {
@@ -201,6 +350,57 @@ final class BuckMeCoreTests: XCTestCase {
     }
 
     @MainActor
+    func testSeedsCreateEightIncomeCategoriesAndMigrateOnlyUntouchedDefaults() throws {
+        let epoch = Date(timeIntervalSince1970: 0)
+        let store = try ModelContainer(for: BuckMeCategory.self, BuckMeTransaction.self,
+                                       configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = ModelContext(store)
+        let legacy = BuckMeCategory(id: "tutoring_income", name: "家教收入", icon: "graduationcap.fill",
+                                    kindRaw: "income", colorHex: "#1F8A5B", sortOrder: 12, updatedAt: epoch)
+        context.insert(legacy)
+        BuckMeLedgerService.seedDefaultCategoriesIfNeeded(in: context)
+        let rows = try context.fetch(FetchDescriptor<BuckMeCategory>())
+        XCTAssertEqual(rows.filter { $0.kindRaw == "expense" }.count, 12)
+        XCTAssertEqual(rows.filter { $0.kindRaw == "vault" }.count, 1)
+        let income = rows.filter { $0.kindRaw == "income" }.sorted { $0.sortOrder < $1.sortOrder }
+        XCTAssertEqual(income.map(\.id), ["salary", "tutoring_income", "bonus", "refund", "invest",
+                                         "redpacket", "secondhand", "other_income"])
+        XCTAssertEqual(income.map(\.sortOrder), Array(12...19))
+        XCTAssertTrue(rows.allSatisfy { $0.updatedAt == epoch })
+        XCTAssertEqual(legacy.name, "兼职收入")
+        XCTAssertEqual(legacy.icon, "briefcase.fill")
+        XCTAssertEqual(legacy.colorHex, "#2B9348")
+
+        // A migrated or synced device can already have every ID and still need the legacy sort orders fixed.
+        let other = try XCTUnwrap(income.last)
+        let vault = try XCTUnwrap(rows.first { $0.id == "vault_transfer" })
+        other.sortOrder = 13
+        vault.sortOrder = 14
+        legacy.name = "我的私教"
+        legacy.icon = "star"
+        legacy.colorHex = "#123456"
+        legacy.sortOrder = 2
+        legacy.isArchived = true
+        legacy.updatedAt = Date()
+        let editedAt = legacy.updatedAt
+        try context.save()
+        let reopened = ModelContext(store)
+        BuckMeLedgerService.seedDefaultCategoriesIfNeeded(in: reopened)
+        BuckMeLedgerService.seedDefaultCategoriesIfNeeded(in: reopened)
+        let saved = try reopened.fetch(FetchDescriptor<BuckMeCategory>())
+        XCTAssertEqual(saved.count, 21)
+        XCTAssertEqual(saved.first { $0.id == other.id }?.sortOrder, 19)
+        XCTAssertEqual(saved.first { $0.id == vault.id }?.sortOrder, 20)
+        let edited = try XCTUnwrap(saved.first { $0.id == legacy.id })
+        XCTAssertEqual(edited.name, "我的私教")
+        XCTAssertEqual(edited.icon, "star")
+        XCTAssertEqual(edited.colorHex, "#123456")
+        XCTAssertEqual(edited.sortOrder, 2)
+        XCTAssertTrue(edited.isArchived)
+        XCTAssertEqual(edited.updatedAt, editedAt)
+    }
+
+    @MainActor
     func testJSONBackupRetainsCategoryBudgetAndDeletionTimestamp() throws {
         let deleted = row(.expense, 990)
         deleted.deletedAt = Date(timeIntervalSince1970: 1_000)
@@ -283,6 +483,20 @@ final class BuckMeCoreTests: XCTestCase {
         let parsed = BuckMeLedgerService.parseQuickLogText(receipt)
         XCTAssertEqual(parsed.amountCents, 1_200)
         XCTAssertEqual(parsed.categoryId, "food")
+    }
+
+    func testSameMerchantCanBeRememberedForIncomeAndExpense() {
+        MerchantCategoryMemory.clear()
+        defer { MerchantCategoryMemory.clear() }
+        let shop = "青杉工作室"
+        MerchantCategoryMemory.learn(merchantOrNote: shop, categoryId: "study")
+        MerchantCategoryMemory.learn(merchantOrNote: shop, categoryId: "tutoring_income")
+        for (status, category) in [("收款成功", "tutoring_income"), ("支付成功", "study")] {
+            let result = BuckMeLedgerService.parseQuickLogText("\(status) ¥10.00\n商户：\(shop)")
+            XCTAssertEqual(result.categoryId, category)
+            XCTAssertFalse(result.needsAI)
+        }
+        XCTAssertEqual(MerchantCategoryMemory.count, 1)
     }
 
     func testCustomVaultGoalGeneratesOrderedMilestonesEndingAtTarget() {

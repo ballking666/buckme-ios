@@ -19,6 +19,7 @@ class Statement {
     return new Statement(this.sql, args);
   }
   rows() { return sqlite.prepare(this.sql).all(...this.args); }
+  async all() { return { results: this.rows(), success: true }; }
   async first() { return this.rows()[0] ?? null; }
 }
 
@@ -41,7 +42,7 @@ beforeEach(() => {
   };
   env = { DB: db as unknown as D1Database, BUCKME_SYNC_TOKEN: token };
 });
-afterEach(() => { vi.useRealTimers(); sqlite.close(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); sqlite.close(); });
 
 interface Reply {
   ok: boolean;
@@ -65,6 +66,11 @@ async function call(path: string, body?: unknown) {
 }
 
 const updated = "2024-01-10T00:00:00.000Z";
+const defaultIds = [
+  "food", "coffee", "snacks", "transport", "shopping", "daily", "fun", "digital", "social", "study", "medical", "other_expense",
+  "salary", "tutoring_income", "bonus", "refund", "invest", "redpacket", "secondhand", "other_income", "vault_transfer",
+];
+const seedTime = "1970-01-01T00:00:00.000Z";
 const tx: BuckMeTransactionDTO = {
   id: "a42cf926-5f1c-4420-ac46-ae96494623d1", type: "expense", amount_cents: 990,
   category_id: "coffee", note: "", source: "manual", occurred_at: updated, updated_at: updated, deleted_at: null,
@@ -93,7 +99,7 @@ describe("authentication and routing", () => {
   });
 
   it("checks the initialized database and distinguishes HTTP errors", async () => {
-    expect(await call("health")).toMatchObject({ status: 200, data: { ok: true } });
+    expect(await call("health")).toMatchObject({ status: 200, data: { ok: true, gemini_configured: false } });
     expect((await call("health", {})).status).toBe(405);
     expect((await call("nothing")).status).toBe(404);
     const req = new Request("https://example.test/api/buckme/quick-log", {
@@ -110,13 +116,41 @@ describe("sync", () => {
     const { data } = await call("sync/pull");
     expect(Object.keys(data).sort()).toEqual(["categories", "ok", "server_time", "transactions", "vault"]);
     expect(data.transactions).toEqual([]);
-    expect(data.categories).toHaveLength(15);
+    expect(data.categories.map(c => c.id)).toEqual(defaultIds);
+    expect(data.categories.map(c => c.sort_order)).toEqual(defaultIds.map((_, i) => i));
+    expect(data.categories.every(c => c.updated_at === seedTime && !c.is_archived)).toBe(true);
     expect(data.categories[1]).toMatchObject({ id: "coffee", name: "奶茶咖啡", is_archived: false });
     expect(data.categories[0]).not.toHaveProperty("changed_ms");
     expect(data.vault).toMatchObject({ mac_fund_cents: 0, tutoring_earned_cents: 0, tutoring_allocated_cents: 0, monthly_budget_cents: 300000 });
     const delta = await call("sync/pull?since=" + data.server_time);
     expect(delta.data).toMatchObject({ categories: [], transactions: [], vault: data.vault });
     expect((await call("sync/pull?since=invalid")).status).toBe(400);
+  });
+
+  it("upgrades an existing catalog once and delivers the migrated defaults on an incremental pull", async () => {
+    sqlite.exec(`DELETE FROM buckme_categories WHERE id IN ('salary','bonus','refund','invest','redpacket','secondhand');
+      UPDATE buckme_categories SET name = '家教收入', icon = 'graduationcap.fill', color_hex = '#1F8A5B', sort_order = 12 WHERE id = 'tutoring_income';
+      UPDATE buckme_categories SET sort_order = 13 WHERE id = 'other_income';
+      UPDATE buckme_categories SET sort_order = 14 WHERE id = 'vault_transfer'`);
+    const before = (await call("sync/pull")).data.server_time;
+    sqlite.exec(schema);
+    const { data } = await call("sync/pull?since=" + before);
+    expect(data.categories.map(c => c.id)).toEqual(defaultIds.slice(12));
+    expect(data.categories.map(c => c.sort_order)).toEqual(defaultIds.slice(12).map((_, i) => 12 + i));
+    expect(data.categories.every(c => c.updated_at === seedTime)).toBe(true);
+    expect(data.categories[1]).toMatchObject({ name: "兼职收入", icon: "briefcase.fill", color_hex: "#2B9348" });
+    sqlite.exec(schema);
+    expect((await call("sync/pull?since=" + data.server_time)).data.categories).toEqual([]);
+  });
+
+  it("preserves edited and archived defaults when the schema is reapplied", async () => {
+    const edits = ["tutoring_income", "other_income", "vault_transfer"].map(id => ({
+      ...cat, id, kind: id === "vault_transfer" ? "vault" : "income", name: "家教收入", sort_order: 2, is_archived: true,
+    }));
+    await call("sync/push", { categories: edits });
+    sqlite.exec(schema);
+    const { data } = await call("sync/pull");
+    for (const edit of edits) expect(data.categories).toContainEqual(edit);
   });
 
   it("accepts offline edits after the last pull, even in the same server millisecond", async () => {
@@ -207,7 +241,162 @@ describe("sync", () => {
   });
 });
 
+describe("optional Gemini fallback", () => {
+  beforeEach(() => { env.GEMINI_API_KEY = crypto.randomUUID(); });
+  const reply = (text: string) => Response.json({ candidates: [{ content: { parts: [{ text }] } }] });
+
+  it("uses an active custom category and keeps the locally known amount", async () => {
+    await call("sync/push", { categories: [cat, { ...cat, id: "retired", is_archived: true }] });
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(reply('{"amount_cents":9999,"category_id":"custom"}'));
+    vi.stubGlobal("fetch", fetcher);
+    const timeout = vi.spyOn(AbortSignal, "timeout");
+    const { status, data } = await call("quick-log", { raw_text: "支付成功 ¥4.00\n商户名称：小铺" });
+    expect(status).toBe(200);
+    expect(data.transaction).toMatchObject({ amount_cents: 400, category_id: "custom", type: "expense" });
+    const [url, options] = fetcher.mock.calls[0];
+    expect(url).toBe("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent");
+    expect(new Headers(options?.headers).get("x-goog-api-key")).toBe(env.GEMINI_API_KEY);
+    expect(timeout).toHaveBeenCalledWith(2500);
+    const request = JSON.parse(String(options?.body));
+    expect(request.generationConfig.responseMimeType).toBe("application/json");
+    expect(request.contents[0].parts[0].text).toContain("custom");
+    expect(request.contents[0].parts[0].text).not.toMatch(/retired|tutoring_income/);
+  });
+
+  it("recovers a missing amount, keeps the explicit category, and replays the saved row during an outage", async () => {
+    env.GEMINI_MODEL = "fixture-model";
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(reply('{"amount_cents":800,"category_id":"food"}'));
+    vi.stubGlobal("fetch", fetcher);
+    const input = { id: "ocr-retry", raw_text: "支付成功\n实付捌元整", category_id: "daily" };
+    const first = await call("quick-log", input);
+    expect(first.data.transaction).toMatchObject({ amount_cents: 800, category_id: "daily" });
+    expect(fetcher.mock.calls[0][0]).toContain("/fixture-model:generateContent");
+    delete env.GEMINI_API_KEY;
+    expect(await call("quick-log", input)).toEqual(first);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a locally recognized income category when only its amount is missing", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply('{"amount_cents":800,"category_id":"redpacket"}')));
+    const { data } = await call("quick-log", { raw_text: "退款到账 捌元整" });
+    expect(data.transaction).toMatchObject({ type: "income", category_id: "refund", amount_cents: 800 });
+  });
+
+  it("can refine an uncategorized credit using an active income category", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply('{"amount_cents":null,"category_id":"invest"}')));
+    const { data } = await call("quick-log", { raw_text: "到账通知\n+88.00" });
+    expect(data.transaction).toMatchObject({ type: "income", category_id: "invest", amount_cents: 8800 });
+  });
+
+  it.each([
+    'not JSON', '```json\n{"category_id":"food","amount_cents":1}\n```',
+    '{"category_id":"missing","amount_cents":null}', '{"category_id":"archived","amount_cents":null}',
+    '{"category_id":"salary","amount_cents":null}', '{"category_id":"food","amount_cents":1.5}',
+    '{"category_id":"food","amount_cents":-1}', '{"category_id":"food","amount_cents":"990"}',
+    '{"category_id":"food","amount_cents":9007199254740992}', '{"category_id":"food","amount_cents":null,"type":"income"}',
+  ])("ignores an invalid suggestion %s", async (suggestion) => {
+    await call("sync/push", { categories: [{ ...cat, id: "archived", is_archived: true }] });
+    const fetcher = vi.fn().mockResolvedValue(reply(suggestion));
+    vi.stubGlobal("fetch", fetcher);
+    const { data } = await call("quick-log", { raw_text: "实付 ¥4.00" });
+    expect(data.transaction).toMatchObject({ amount_cents: 400, category_id: "other_expense" });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("revalidates a suggested category if it is archived during the model call", async () => {
+    await call("sync/push", { categories: [cat] });
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      await call("sync/push", { categories: [{ ...cat, is_archived: true }] });
+      return reply('{"category_id":"custom","amount_cents":null}');
+    }));
+    const { data } = await call("quick-log", { raw_text: "实付 ¥4.00" });
+    expect(data.transaction).toMatchObject({ amount_cents: 400, category_id: "other_expense" });
+  });
+
+  it("retains local responses on network, HTTP, timeout, or empty candidate errors", async () => {
+    const fetcher = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError("offline"))
+      .mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockRejectedValueOnce(new DOMException("timed out", "TimeoutError"))
+      .mockResolvedValueOnce(Response.json({ candidates: [] }));
+    vi.stubGlobal("fetch", fetcher);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      expect((await call("quick-log", { raw_text: "实付 ¥4.00" })).data.transaction).toMatchObject({ amount_cents: 400, category_id: "other_expense" });
+    }
+    expect((await call("quick-log", { raw_text: "实付金额模糊" })).status).toBe(400);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+
+  it("skips Gemini for resolved or structured input, invalid payments and a blank key", async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetcher);
+    expect((await call("health")).data).toMatchObject({ ok: true, gemini_configured: true });
+    for (const body of [
+      { raw_text: "支付成功\n收款方：瑞幸咖啡\n¥4.00" }, { amount_cents: 400, raw_text: "  " },
+      { amount_cents: 400, raw_text: "小铺", category_id: "other_expense" },
+    ]) expect((await call("quick-log", body)).status).toBe(200);
+    for (const raw_text of ["实付金额 4.00 USD", "付款失败 ¥4.00"]) {
+      expect((await call("quick-log", { raw_text })).status).toBe(400);
+    }
+    expect((await call("quick-log", { amount_yuan: "1.234", raw_text: "实付 ¥4.00" })).status).toBe(400);
+    env.GEMINI_API_KEY = "  ";
+    expect((await call("quick-log", { raw_text: "实付 ¥4.00" })).status).toBe(200);
+    expect((await call("health")).data).toMatchObject({ ok: true, gemini_configured: false });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+});
+
 describe("quick-log", () => {
+  it.each(["¥ 4.00", "¥\n4.00", "Y 4.00", "4.00"])("records the Chengdu metro fare with amount line %j", async (line) => {
+    const raw_text = [
+      "扣费凭证", "通过零钱扣款", line, "扣费项目 成都地铁免密支付（乘车码）",
+      "乘车路线 4号线成都西站-8号线净居寺", "乘车时间 2026-12-05 07:29:49",
+      "备注 你在成都地铁的账号成都地铁微信代扣扣费成功，你可以点击消息管理你的扣费项目",
+    ].join("\n");
+    const { data } = await call("quick-log", { raw_text });
+    expect(data.transaction).toMatchObject({ amount_cents: 400, type: "expense", category_id: "transport", note: expect.stringContaining("成都地铁") });
+  });
+
+  it.each([
+    ["收到红包\n已存入零钱\n+¥88.00", "income", "redpacket"],
+    ["收到转账\n兼职家教课时费\n+ 88.00", "income", "tutoring_income"],
+    ["退款成功\n原路退回\n到账金额 88.00", "income", "refund"],
+    ["到账通知\n代发工资\n收款金额：88.00", "income", "salary"],
+    ["闲鱼卖出二手书\n收款成功\n88.00", "income", "secondhand"],
+    ["奖金发放\n入账金额 88.00", "income", "bonus"],
+    ["收益到账\n理财分红\n88.00", "income", "invest"],
+    ["已收款\n88.00", "income", "other_income"],
+    ["+ 88.00", "income", "other_income"],
+    ["支付成功\n收款方：瑞幸咖啡\n¥88.00", "expense", "coffee"],
+    ["通过余额扣款\n收款商户：瑞幸咖啡\n+¥88.00", "expense", "coffee"],
+    ["通过零钱扣款\n收款商户：自选式自动售货柜\n先购后付\n88.00", "expense", "snacks"],
+    ["付款成功\nApple Pay\nApp Store 会员续费\n¥88.00", "expense", "digital"],
+    ["支付成功\n请客聚餐\n¥88.00", "expense", "social"],
+  ])("infers %s", async (raw_text, type, category_id) => {
+    const { data } = await call("quick-log", { raw_text });
+    expect(data.transaction).toMatchObject({ amount_cents: 8800, type, category_id });
+  });
+
+  it("recognizes a credit sign when the amount comes from the Shortcut", async () => {
+    const { data } = await call("quick-log", { raw_text: "+￥", amount_cents: 8800 });
+    expect(data.transaction).toMatchObject({ type: "income", amount_cents: 8800, category_id: "other_income" });
+  });
+
+  it("honors an explicit direction even when the receipt indicates income", async () => {
+    const body = { raw_text: "收到转账\n+¥88.00", type: "expense" };
+    const { data } = await call("quick-log", body);
+    expect(data.transaction).toMatchObject({ amount_cents: 8800, type: "expense", category_id: "social" });
+  });
+
+  it("ignores route numbers, quantities, account details, and non-payment prices", async () => {
+    const fields = ["乘车路线", "路线", "车次", "班次", "座位号", "取餐号", "余额", "优惠金额", "立减", "折扣", "原价", "手续费",
+      "订单号", "交易单号", "流水号", "卡号", "卡号尾号", "末四位"];
+    const raw_text = ["扣款成功", ...fields.map(label => label + "：\n¥\n8.00"),
+      ...[..."号线站路楼层栋室座期次天周月年人件份杯个折%％"].map(unit => "¥8.00" + unit), "4.00"].join("\n");
+    const { data } = await call("quick-log", { raw_text });
+    expect(data.transaction).toMatchObject({ amount_cents: 400, type: "expense" });
+  });
+
   it.each([
     ["微信支付 支付成功 瑞幸咖啡 ￥9.90", 990, "coffee"],
     ["支付宝\n订单金额：￥19.90\n优惠：￥10.00\n实付：￥9.90\n商户名称：瑞幸咖啡", 990, "coffee"],
@@ -240,7 +429,7 @@ describe("quick-log", () => {
   it("converts structured yuan exactly and infers an income category", async () => {
     const { data } = await call("quick-log", { type: "income", amount_yuan: 1.15, merchant: "家教课时" });
     expect(data.transaction).toMatchObject({ amount_cents: 115, category_id: "tutoring_income", note: "家教课时" });
-    expect(data.banner_text).toBe("buckme · 已记 +¥1.15（家教收入）");
+    expect(data.banner_text).toBe("buckme · 已记 +¥1.15（兼职收入）");
   });
 
   it.each([
