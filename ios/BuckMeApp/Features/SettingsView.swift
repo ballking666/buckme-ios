@@ -67,7 +67,8 @@ struct SettingsView: View {
             } header: {
                 Text("声触与隐私")
             } footer: {
-                Text("零广告，不推理财，不收全福银行式手续费。")
+                let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+                Text("buckme v\(version) · 零广告，不推理财，不收全福银行式手续费。")
                     .frame(maxWidth: .infinity).padding(.top, 18)
             }
         }
@@ -142,7 +143,7 @@ struct SettingsView: View {
             let categories = try context.fetch(FetchDescriptor<BuckMeCategory>())
             switch format {
             case .csv:
-                return Data(BuckMeLedgerService.exportCSV(transactions: rows, categories: categories).utf8)
+                return Data(LedgerCSVExporter.export(transactions: rows, categories: categories).utf8)
             case .json:
                 return try BuckMeLedgerService.exportJSON(transactions: rows, categories: categories,
                                                           budgetCents: SyncManager.shared.config.monthlyBudgetCents)
