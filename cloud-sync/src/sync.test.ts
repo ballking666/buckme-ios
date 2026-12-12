@@ -24,12 +24,16 @@ interface Reply {
   accepted_category_ids: string[];
   transaction: BuckMeTransactionDTO;
   banner_text: string;
+  ledger_id: string;
+  budget_updated_at: string;
+  last_transaction_ms: number;
+  has_transactions: boolean;
 }
 
-async function call(path: string, body?: unknown) {
+async function call(path: string, body?: unknown, headers: Record<string, string> = {}) {
   const response = await worker.fetch(new Request("https://example.test/api/buckme/" + path, {
     method: body === undefined ? "GET" : "POST",
-    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", ...headers },
     body: JSON.stringify(body),
   }), env);
   return { status: response.status, data: await response.json() as Reply };
@@ -82,6 +86,91 @@ describe("authentication and routing", () => {
 });
 
 describe("sync", () => {
+  const v2 = { "X-BuckMe-Protocol": "2" };
+  it("binds writes to a stable ledger, including after migration and a database replacement", async () => {
+    const state = (await call("health", undefined, v2)).data;
+    expect(state.ledger_id).toMatch(/^[a-f0-9]{32}$/);
+    expect(state.has_transactions).toBe(false);
+    sqlite.exec(schema);
+    const bind = { ...v2, "X-BuckMe-Ledger": state.ledger_id };
+    const first = (await call("sync/push", { transactions: [tx] }, bind)).data;
+    expect(first.ledger_id).toBe(state.ledger_id);
+    expect(first.last_transaction_ms).toBeGreaterThan(0);
+    const delta = (await call("sync/pull?since=" + first.server_time, undefined, bind)).data;
+    expect(delta).toMatchObject({ transactions: [], has_transactions: true, last_transaction_ms: first.last_transaction_ms });
+    sqlite.exec("DELETE FROM buckme_identity; DELETE FROM buckme_transactions;");
+    sqlite.exec(schema);
+    expect((await call("sync/push", { transactions: [tx] }, bind)).status).toBe(409);
+    expect((await call("sync/pull")).data.transactions).toEqual([]);
+  });
+
+  it("protects concurrent budget writes and treats a lost response as a replay", async () => {
+    const state = (await call("sync/pull", undefined, v2)).data;
+    const headers = { ...v2, "X-BuckMe-Ledger": state.ledger_id, "X-BuckMe-Budget": state.budget_updated_at };
+    const first = await call("sync/push", { monthly_budget_cents: 1000 }, headers);
+    expect(first.status).toBe(200);
+    expect(first.data.budget_updated_at).not.toBe(state.budget_updated_at);
+    expect((await call("sync/push", { monthly_budget_cents: 1000 }, headers)).status).toBe(200);
+    expect((await call("sync/push", { monthly_budget_cents: 2000 }, headers)).status).toBe(409);
+    expect((await call("sync/pull")).data.vault.monthly_budget_cents).toBe(1000);
+    expect((await call("sync/push", { monthly_budget_cents: 2000 },
+      { ...headers, "X-BuckMe-Budget": first.data.budget_updated_at })).status).toBe(200);
+  });
+
+  it("cannot resurrect deleted rows at the same revision, but allows a later undo", async () => {
+    await call("sync/push", { transactions: [{ ...tx, deleted_at: updated }] });
+    const replay = await call("sync/push", { transactions: [tx] });
+    expect(replay.data.accepted_tx_ids).toEqual([]);
+    expect((await call("sync/pull")).data.transactions[0].deleted_at).toBe(updated);
+    const undo = { ...tx, updated_at: "2024-01-10T00:00:00.001Z" };
+    expect((await call("sync/push", { transactions: [undo] })).data.accepted_tx_ids).toEqual([tx.id]);
+    expect((await call("sync/pull")).data.transactions).toEqual([undo]);
+  });
+
+  it("does not let a newer unchanged mirror absorb concurrent deposits or withdrawals", async () => {
+    await call("sync/vault-mirror", vault);
+    const deposit = { ...tx, type: "vault_in", category_id: "vault_transfer", amount_cents: 500 };
+    const withdrawal = { ...deposit, id: "out", type: "vault_out", amount_cents: 300 };
+    await call("sync/push", { transactions: [deposit, withdrawal] });
+    const next = { ...vault, updated_at: "2024-01-11T00:00:00.000Z" };
+    expect((await call("sync/vault-mirror", next)).data.vault.mac_fund_cents).toBe(vault.mac_fund_cents + 200);
+    expect((await call("sync/vault-mirror", next)).data.vault.mac_fund_cents).toBe(vault.mac_fund_cents + 200);
+    await call("sync/push", { transactions: [{ ...deposit, deleted_at: next.updated_at, updated_at: next.updated_at }] });
+    expect((await call("sync/pull")).data.vault.mac_fund_cents).toBe(vault.mac_fund_cents - 300);
+  });
+
+  it("rejects misspelled writes and invalid quick-log categories without breaking empty deltas", async () => {
+    expect((await call("sync/push", { transations: [tx] })).status).toBe(400);
+    expect((await call("sync/push", { transactions: [], categories: [] })).status).toBe(200);
+    expect((await call("quick-log", { amount_cents: 90, category_id: "salary" })).status).toBe(400);
+    expect((await call("quick-log", { amount_cents: 90, category_id: "missing" })).status).toBe(400);
+    sqlite.exec("UPDATE buckme_categories SET is_archived = 1 WHERE id = 'coffee'");
+    expect((await call("quick-log", { amount_cents: 90, category_id: "coffee" })).status).toBe(400);
+    expect((await call("quick-log", { raw_text: "商户名称：瑞幸咖啡\n¥9.90" })).data.transaction.category_id).toBe("other_expense");
+    sqlite.exec("DROP TABLE buckme_categories");
+    expect((await call("health")).status).toBe(500);
+  });
+
+  it("limits a quick-log credential to creating and replaying its own request", async () => {
+    env.BUCKME_QUICK_LOG_TOKEN = crypto.randomUUID();
+    const limited = { Authorization: "Bearer " + env.BUCKME_QUICK_LOG_TOKEN };
+    await call("sync/push", { transactions: [{ ...tx, note: "private" }] });
+    const body = { id: tx.id, amount_cents: 11, category_id: "daily" };
+    const fresh = await call("quick-log", body, limited);
+    expect(fresh.status).toBe(200);
+    expect(JSON.stringify(fresh)).not.toContain("private");
+    expect((await call("quick-log", body, limited)).status).toBe(200);
+    expect((await call("sync/pull")).data.transactions).toHaveLength(2);
+    for (const [path, data] of [["sync/pull", undefined], ["sync/push", { monthly_budget_cents: 1 }],
+      ["sync/vault-mirror", vault], ["quick-log", { type: "vault_out", amount_cents: 5 }]] as const) {
+      expect((await call(path, data, limited)).status).toBe(403);
+    }
+    expect((await worker.fetch(new Request("https://example.test/api/vessel/sync/pull", { headers: limited }), env)).status).toBe(403);
+    env.BUCKME_QUICK_LOG_TOKEN = crypto.randomUUID();
+    expect((await call("quick-log", body, limited)).status).toBe(401);
+    expect((await call("health")).status).toBe(200);
+  });
+
   it("returns the frozen full snapshot and empty subsequent delta", async () => {
     const { data } = await call("sync/pull");
     expect(Object.keys(data).sort()).toEqual(["categories", "ok", "server_time", "transactions", "vault"]);

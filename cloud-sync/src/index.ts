@@ -7,6 +7,9 @@ export type { BuckMeTxType } from "./parser";
 export interface Env {
   DB: D1Database;
   BUCKME_SYNC_TOKEN?: string;
+  BUCKME_QUICK_LOG_TOKEN?: string;
+  BUCKME_MIRROR_TOKEN?: string;
+  VESSEL_SYNC_TOKEN?: string;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
 }
@@ -14,6 +17,10 @@ export interface Env {
 const txTypes = ["expense", "income", "vault_in", "vault_out"] as const;
 const sources = ["manual", "shortcut_ocr", "apple_pay", "vessel_tutoring", "vessel_vault"] as const;
 const kinds = ["expense", "income", "vault"] as const;
+
+function checkFields(body: Fields, allowed: string[]) {
+  if (Object.keys(body).some(key => !allowed.includes(key))) throw new InputError("请求包含未知字段，请检查拼写");
+}
 
 export interface BuckMeTransactionDTO {
   id: string;
@@ -107,6 +114,8 @@ function upsertRows(
       changed_ms = CASE WHEN (${data.map((key) => `old.${key}`).join(", ")}) IS (${incoming.join(", ")})
                         THEN old.changed_ms ELSE excluded.changed_ms END
     WHERE rtrim(excluded.updated_at, 'Z') >= rtrim(old.updated_at, 'Z')
+    ${table === "buckme_transactions" ? `AND NOT (old.deleted_at IS NOT NULL AND excluded.deleted_at IS NULL
+      AND rtrim(excluded.updated_at, 'Z') = rtrim(old.updated_at, 'Z'))` : ""}
     RETURNING id
   `);
   const statements: D1PreparedStatement[] = [];
@@ -133,14 +142,24 @@ function upsertRows(
 const ledgerBalance = `(SELECT coalesce(sum(CASE type WHEN 'vault_in' THEN amount_cents ELSE -amount_cents END), 0)
   FROM buckme_transactions WHERE deleted_at IS NULL AND type IN ('vault_in', 'vault_out'))`;
 
+const versionColumns = `(SELECT ledger_id FROM buckme_identity WHERE id = 1) AS ledger_id,
+  coalesce((SELECT max(changed_ms) FROM buckme_transactions), 0) AS last_transaction_ms,
+  EXISTS(SELECT 1 FROM buckme_transactions) AS has_transactions, budget_updated_at`;
+
+function versionInfo(row: Fields) {
+  if (!row.ledger_id) throw new Error("missing ledger identity");
+  return { ledger_id: String(row.ledger_id), last_transaction_ms: Number(row.last_transaction_ms),
+    has_transactions: Boolean(row.has_transactions), budget_updated_at: String(row.budget_updated_at) };
+}
+
 const readState = `
-  SELECT cursor_ms, monthly_budget_cents, budget_updated_at, mirror_updated_at,
+  SELECT cursor_ms, monthly_budget_cents, ${versionColumns}, mirror_updated_at,
     tutoring_earned_cents, tutoring_allocated_cents,
     coalesce(mac_fund_cents, 0) + (${ledgerBalance} - mirror_ledger_cents) AS mac_fund_cents,
     (SELECT max(changed_ms) FROM buckme_transactions WHERE changed_ms > mirror_cursor_ms) AS ledger_ms
   FROM buckme_meta WHERE id = 1`;
 
-function syncState(row: Fields) {
+function syncState(row: Fields, versioned = false) {
   const times = [String(row.budget_updated_at), new Date(Number(row.ledger_ms)).toISOString()];
   if (row.mirror_updated_at) times.push(String(row.mirror_updated_at));
   const vault: BuckMeVaultSummaryDTO = {
@@ -150,25 +169,37 @@ function syncState(row: Fields) {
     monthly_budget_cents: Number(row.monthly_budget_cents),
     updated_at: times.map((time) => time.slice(0, -1)).sort().at(-1) + "Z",
   };
-  return { ok: true, server_time: new Date(Number(row.cursor_ms)).toISOString(), vault };
+  return { ok: true, server_time: new Date(Number(row.cursor_ms)).toISOString(), vault,
+    ...(versioned ? versionInfo(row) : {}) };
 }
 
-async function pull(db: D1Database, since: string | null) {
+async function pull(db: D1Database, since: string | null, versioned: boolean) {
   const after = since === null ? -1 : Date.parse(instant(since, "since"));
   const [, txs, cats, state] = await db.batch<Fields>([
-    advanceClock(db),
+    versioned ? db.prepare("SELECT 1") : advanceClock(db),
     db.prepare(`SELECT ${txColumns.join(", ")} FROM buckme_transactions WHERE changed_ms > ? ORDER BY changed_ms, id`).bind(after),
     db.prepare(`SELECT ${categoryColumns.join(", ")} FROM buckme_categories WHERE changed_ms > ? ORDER BY sort_order, id`).bind(after),
     db.prepare(readState),
   ]);
   return {
-    ...syncState(state.results[0]),
+    ...syncState(state.results[0], versioned),
     transactions: txs.results,
     categories: cats.results.map((row) => ({ ...row, is_archived: Boolean(row.is_archived) })),
   };
 }
 
-async function push(db: D1Database, body: Fields) {
+async function push(db: D1Database, body: Fields, versioned: boolean, headers: Headers) {
+  checkFields(body, ["transactions", "categories", "monthly_budget_cents"]);
+  const expectedBudget = headers.get("X-BuckMe-Budget");
+  if (versioned) {
+    const head = await db.prepare(`SELECT ${versionColumns}, monthly_budget_cents FROM buckme_meta WHERE id=1`).first<Fields>();
+    if (!head?.ledger_id || head.ledger_id !== headers.get("X-BuckMe-Ledger")
+      || Number(head.last_transaction_ms) < Number(headers.get("X-BuckMe-Last-Transaction"))) {
+      throw new Conflict("账本已更换或回退，请先核对");
+    }
+    if (body.monthly_budget_cents !== undefined && body.monthly_budget_cents !== head.monthly_budget_cents
+      && expectedBudget !== head.budget_updated_at) throw new Conflict("预算已更改，请先核对");
+  }
   const txs = upsertRows(db, "buckme_transactions", list(body.transactions).map(transaction));
   const cats = upsertRows(db, "buckme_categories", list(body.categories).map(category));
   const writes = [advanceClock(db), ...txs, ...cats];
@@ -176,15 +207,20 @@ async function push(db: D1Database, body: Fields) {
     const budget = integer(body.monthly_budget_cents, "monthly_budget_cents", 0);
     writes.push(db.prepare(`UPDATE buckme_meta SET monthly_budget_cents = ?1,
       budget_updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', cursor_ms / 1000.0, 'unixepoch')
-      WHERE id = 1 AND monthly_budget_cents <> ?1`).bind(budget));
+      WHERE id = 1 AND monthly_budget_cents <> ?1 AND (?2 IS NULL OR budget_updated_at = ?2)`)
+      .bind(budget, versioned ? expectedBudget : null));
   }
   const results = await db.batch<Fields>([...writes, db.prepare(readState)]);
+  const state = results.at(-1)!.results[0];
+  if (versioned && body.monthly_budget_cents !== undefined && state.monthly_budget_cents !== body.monthly_budget_cents) {
+    throw new Conflict("预算已更改，请先核对");
+  }
   function acceptedIds(start: number, count: number) {
     const ids = results.slice(start, start + count).flatMap((result) => result.results.map((row) => String(row.id)));
     return [...new Set(ids)];
   }
   return {
-    ...syncState(results.at(-1)!.results[0]),
+    ...syncState(state, versioned),
     accepted_tx_ids: acceptedIds(1, txs.length),
     accepted_category_ids: acceptedIds(1 + txs.length, cats.length),
   };
@@ -198,7 +234,9 @@ async function mirrorVault(db: D1Database, body: Fields) {
   const results = await db.batch<Fields>([
     advanceClock(db),
     // A new PC total already includes reconciled ledger transfers. Replaying it must keep newer phone edits.
-    db.prepare(`UPDATE buckme_meta SET mirror_ledger_cents = coalesce(?3, ${ledgerBalance}), mirror_cursor_ms = cursor_ms
+    db.prepare(`UPDATE buckme_meta SET mirror_ledger_cents = coalesce(?3,
+        CASE WHEN mirror_updated_at IS NULL OR ?2 = mac_fund_cents + ${ledgerBalance} - mirror_ledger_cents
+             THEN ${ledgerBalance} ELSE mirror_ledger_cents END), mirror_cursor_ms = cursor_ms
       WHERE id = 1 AND (mirror_updated_at IS NULL OR rtrim(?1, 'Z') > rtrim(mirror_updated_at, 'Z')
         OR (?1 = mirror_updated_at AND (?2 <> mac_fund_cents OR (?3 IS NOT NULL AND ?3 <> mirror_ledger_cents))))`)
       .bind(updated, macFund, reconciled),
@@ -250,23 +288,36 @@ async function suggestReceipt(env: Env, key: string, raw: string, kind: BuckMeCa
   }
 }
 
-async function quickLog(env: Env, body: Fields) {
+async function quickLog(env: Env, body: Fields, limited: boolean) {
+  checkFields(body, ["id", "type", "amount_cents", "amount_yuan", "category_id", "merchant", "note", "source", "raw_text", "occurred_at"]);
   const db = env.DB;
-  const id = text(body.id ?? crypto.randomUUID(), "id");
+  const requestId = text(body.id ?? crypto.randomUUID(), "id");
+  const id = limited ? "quick-" + createHash("sha256").update(requestId).digest("hex") : requestId;
   const stored = db.prepare(`SELECT ${txColumns.map((key) => "t." + key).join(", ")}, coalesce(c.name, t.category_id) AS category_name
     FROM buckme_transactions t LEFT JOIN buckme_categories c ON c.id = t.category_id WHERE t.id = ?`).bind(id);
   if (body.id !== undefined) {
     const existing = await stored.first<Fields>();
-    if (existing) return quickLogResponse(existing);
+    if (existing) return limited ? json({ ok: true, id, duplicate: true }) : quickLogResponse(existing);
   }
   const raw = text(body.raw_text ?? "", "raw_text", true);
   const receipt = parseReceipt(raw);
   if (receipt.unsupported) throw new InputError("凭证状态或币种不支持自动记账，请手动核对");
   const type = choice(body.type === undefined ? receipt.type : body.type, txTypes, "type");
   const kind = type === "vault_in" || type === "vault_out" ? "vault" : type;
+  if (limited && (kind === "vault" || String(body.source).startsWith("vessel_"))) {
+    return json({ ok: false, error: "此令牌只能用于日常收支" }, 403);
+  }
   const merchant = text(body.merchant ?? receipt.merchant, "merchant", true);
   const note = text(body.note ?? merchant, "note", true);
-  const cat = text(body.category_id ?? inferCategory(type, [merchant, note, raw].join("\n")), "category_id");
+  let cat = text(body.category_id ?? inferCategory(type, [merchant, note, raw].join("\n")), "category_id");
+  const fallback = kind === "vault" ? "vault_transfer" : "other_" + kind;
+  const available = await db.prepare(`SELECT id FROM buckme_categories WHERE kind = ? AND is_archived = 0
+    ORDER BY CASE id WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END, sort_order, id LIMIT 1`)
+    .bind(kind, cat, fallback).first<{ id: string }>();
+  if (!available || (body.category_id !== undefined && available.id !== cat)) {
+    throw new InputError("分类不存在、已归档或与交易方向不符");
+  }
+  cat = available.id;
   const needsCategory = body.category_id === undefined && (cat === "other_expense" || cat === "other_income");
   let amount = body.amount_cents !== undefined ? integer(body.amount_cents, "amount_cents", 1)
     : body.amount_yuan !== undefined ? integer(yuanToCents(body.amount_yuan), "amount_yuan", 1) : receipt.amountCents;
@@ -283,14 +334,15 @@ async function quickLog(env: Env, body: Fields) {
     if (needsCategory) suggestedCategory = hint?.categoryId ?? null;
   }
   if (amount === null) throw new InputError("没认准实付金额，请填入明确的人民币金额");
-  const [, , found] = await db.batch<Fields>([
+  const [, inserted, found] = await db.batch<Fields>([
     advanceClock(db),
     db.prepare(`INSERT INTO buckme_transactions (${txColumns.join(", ")}, changed_ms)
       VALUES (?, ?, ?, coalesce((SELECT id FROM buckme_categories WHERE id = ? AND kind = ? AND is_archived = 0), ?),
-        ?, ?, ?, ?, NULL, ${clockValue}) ON CONFLICT(id) DO NOTHING`)
+        ?, ?, ?, ?, NULL, ${clockValue}) ON CONFLICT(id) DO NOTHING RETURNING id`)
       .bind(id, type, amount, suggestedCategory, kind, cat, note, source, occurredAt, now),
     stored,
   ]);
+  if (limited && !inserted.results.length) return json({ ok: true, id, duplicate: true });
   return quickLogResponse(found.results[0]);
 }
 
@@ -305,6 +357,8 @@ function quickLogResponse(row: Fields) {
     banner_text: `buckme · 已记 ${sign}¥${digits.slice(0, -2)}.${digits.slice(-2)}（${category_name}）`,
   });
 }
+
+class Conflict extends Error {}
 
 function authorized(request: Request, expected?: string): boolean {
   const bearer = /^Bearer ([^\s,]+)$/i.exec(request.headers.get("Authorization") ?? "");
@@ -325,10 +379,20 @@ const routes = new Map([
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    if (!authorized(request, env.BUCKME_SYNC_TOKEN)) {
+    const url = new URL(request.url);
+    const owner = authorized(request, env.BUCKME_SYNC_TOKEN);
+    const quick = !owner && authorized(request, env.BUCKME_QUICK_LOG_TOKEN);
+    const mirror = !owner && authorized(request, env.BUCKME_MIRROR_TOKEN);
+    const vessel = !owner && authorized(request, env.VESSEL_SYNC_TOKEN);
+    if (!owner && !quick && !mirror && !vessel) {
       return json({ ok: false, error: "请检查同步口令" }, 401, { "WWW-Authenticate": "Bearer" });
     }
-    const url = new URL(request.url);
+    if (!owner && !(quick && url.pathname === "/api/buckme/quick-log")
+      && !(mirror && url.pathname === "/api/buckme/sync/vault-mirror")
+      && !(vessel && url.pathname.startsWith("/api/vessel/"))) {
+      return json({ ok: false, error: "此令牌无权使用该功能" }, 403);
+    }
+    const versioned = request.headers.get("X-BuckMe-Protocol") === "2";
     const method = routes.get(url.pathname);
     if (!method) return json({ ok: false, error: "接口不存在" }, 404);
     if (request.method !== method) return json({ ok: false, error: "请求方法不对" }, 405, { Allow: method });
@@ -336,16 +400,21 @@ export default {
       if (url.pathname === "/api/vessel/health") return json(await vesselHealth(env.DB));
       if (url.pathname === "/api/vessel/sync/pull") return json(await vesselPull(env.DB, url.searchParams.get("since")));
       if (url.pathname === "/api/buckme/health") {
-        if (!await env.DB.prepare("SELECT id FROM buckme_meta WHERE id = 1").first()) throw new Error("schema");
-        return json({ ok: true, server_time: new Date().toISOString(), gemini_configured: Boolean(env.GEMINI_API_KEY?.trim()) });
+        const head = await env.DB.prepare(`SELECT ${versionColumns}, cursor_ms, monthly_budget_cents,
+          EXISTS(SELECT 1 FROM buckme_categories) AS catalog FROM buckme_meta WHERE id = 1`).first<Fields>();
+        if (!head?.catalog || !head.ledger_id) throw new Error("schema");
+        return json({ ok: true, server_time: new Date().toISOString(), gemini_configured: Boolean(env.GEMINI_API_KEY?.trim()),
+          ...(versioned ? { ...versionInfo(head), monthly_budget_cents: head.monthly_budget_cents,
+            cursor: new Date(Number(head.cursor_ms)).toISOString() } : {}) });
       }
-      if (url.pathname === "/api/buckme/sync/pull") return json(await pull(env.DB, url.searchParams.get("since")));
+      if (url.pathname === "/api/buckme/sync/pull") return json(await pull(env.DB, url.searchParams.get("since"), versioned));
       const body = object(await request.json().catch(() => { throw new InputError("请求正文需要有效的 JSON"); }));
       if (url.pathname === "/api/vessel/sync/push") return json(await vesselPush(env.DB, body));
-      if (url.pathname === "/api/buckme/sync/push") return json(await push(env.DB, body));
+      if (url.pathname === "/api/buckme/sync/push") return json(await push(env.DB, body, versioned, request.headers));
       if (url.pathname === "/api/buckme/sync/vault-mirror") return json(await mirrorVault(env.DB, body));
-      return await quickLog(env, body);
+      return await quickLog(env, body, quick);
     } catch (error) {
+      if (error instanceof Conflict) return json({ ok: false, error: error.message }, 409);
       if (error instanceof InputError) return json({ ok: false, error: error.message }, 400);
       return json({ ok: false, error: "账本暂时读写失败，请稍后再试" }, 500);
     }

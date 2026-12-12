@@ -13,6 +13,13 @@ CREATE TABLE IF NOT EXISTS buckme_meta (
 
 INSERT OR IGNORE INTO buckme_meta (id) VALUES (1);
 
+-- Keep the identity stable when upgrading an existing database.
+CREATE TABLE IF NOT EXISTS buckme_identity (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  ledger_id TEXT NOT NULL
+) STRICT;
+INSERT OR IGNORE INTO buckme_identity (id, ledger_id) VALUES (1, lower(hex(randomblob(16))));
+
 CREATE TABLE IF NOT EXISTS buckme_transactions (
   id TEXT PRIMARY KEY,
   type TEXT NOT NULL CHECK (type IN ('expense', 'income', 'vault_in', 'vault_out')),
@@ -39,6 +46,8 @@ CREATE TABLE IF NOT EXISTS buckme_categories (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS buckme_tx_changes ON buckme_transactions(changed_ms);
+CREATE INDEX IF NOT EXISTS buckme_live_vault ON buckme_transactions(type, amount_cents)
+  WHERE deleted_at IS NULL AND type IN ('vault_in', 'vault_out');
 CREATE INDEX IF NOT EXISTS buckme_category_changes ON buckme_categories(changed_ms);
 
 -- The edit time stays at the epoch so offline user edits win. The separate change
