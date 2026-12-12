@@ -70,12 +70,22 @@ async function measure(size) {
 
 try {
   const db = await mf.getD1Database("DB");
-  const statements = readFileSync("schema.sql", "utf8").replace(/^--.*$/gm, "").split(";").map(x => x.trim()).filter(Boolean);
+  // A trigger's last SELECT and END belong to a single SQLite statement.
+  const statements = readFileSync("schema.sql", "utf8").replace(/^--.*$/gm, "").split(/;(?!\s*END;)/i).map(x => x.trim()).filter(Boolean);
   const migrate = () => db.batch(statements.map(s => db.prepare(s)));
   await migrate();
   ledger = (await call("health")).data.ledger_id;
   assert.match(ledger, /^[0-9a-f]{32}$/);
   await call("sync/pull", undefined, quick, 403);
+  const initial = (await call("sync/pull")).data;
+  assert.equal(initial.categories.length, 21);
+  assert.deepEqual((await call("sync/pull?since=" + initial.server_time)).data.categories, []);
+  const huge = { ...tx(0), amount_cents: Number.MAX_SAFE_INTEGER };
+  const rejected = await call("sync/push", { transactions: [huge, { ...huge, id: "overflow", amount_cents: 2 }] }, secret, 409);
+  assert.equal(rejected.data.code, "vault_range");
+  const unchanged = (await call("sync/pull")).data;
+  assert.equal(unchanged.server_time, initial.server_time);
+  assert.equal(unchanged.transactions.length, 0);
   let count = 0;
   for (const size of process.argv.includes("--large") ? [1000, 10000, 50000] : [1000]) {
     while (count < size) {

@@ -30,7 +30,7 @@ npx wrangler d1 create buckme-db
 npx wrangler d1 export buckme-db --remote --output .wrangler/buckme-before-upgrade.sql --config .wrangler/deploy.toml
 ```
 
-**先应用结构，再发布 Worker。** 此版新增账本身份表、分页索引和金库存取索引。重复执行不会更改已有账本身份。以下命令在新库中建立表和 21 个默认分类。在已有数据库上再次运行会补齐分类，迁移未编辑的旧默认项，并保留用户修改。[Cloudflare D1 入门](https://developers.cloudflare.com/d1/get-started/)
+**先应用结构，再发布 Worker。** 此版新增账本身份表、分页索引、金库存取索引和合计范围校验触发器。重复执行不会更改已有账本身份。以下命令在新库中建立表和 21 个默认分类。在已有数据库上再次运行会补齐分类，迁移未编辑的旧默认项，并保留用户修改。[Cloudflare D1 入门](https://developers.cloudflare.com/d1/get-started/)
 
 ```sh
 npx wrangler d1 execute buckme-db --remote --file=schema.sql --config .wrangler/deploy.toml

@@ -95,16 +95,17 @@ function category(value: unknown): BuckMeCategoryDTO {
 const txColumns = ["id", "type", "amount_cents", "category_id", "note", "source", "occurred_at", "updated_at", "deleted_at"];
 const categoryColumns = ["id", "name", "icon", "kind", "color_hex", "sort_order", "is_archived", "updated_at"];
 const clockValue = "(SELECT cursor_ms FROM buckme_meta WHERE id = 1)";
+const nextClock = "(SELECT max(cursor_ms + 1, ?) FROM buckme_meta WHERE id = 1)";
 
 // Every batch shares one server cursor. An offline edit can arrive long after its client updated_at.
-function advanceClock(db: D1Database) {
-  return db.prepare("UPDATE buckme_meta SET cursor_ms = max(cursor_ms + 1, ?) WHERE id = 1").bind(Date.now());
+function advanceClock(db: D1Database, time = Date.now()) {
+  return db.prepare("UPDATE buckme_meta SET cursor_ms = max(cursor_ms + 1, ?) WHERE id = 1").bind(time);
 }
 
 // Each JSON binding stays within D1's 2 MB string limit. All chunks commit in the same batch.
 function upsertRows(
   db: D1Database, table: "buckme_transactions" | "buckme_categories", rows: (BuckMeTransactionDTO | BuckMeCategoryDTO)[],
-  versioned: boolean,
+  versioned: boolean, time: number,
 ) {
   const columns = table === "buckme_transactions" ? txColumns : categoryColumns;
   const data = columns.slice(1);
@@ -115,7 +116,7 @@ function upsertRows(
     : transactionTable ? "(old.deleted_at IS NULL OR excluded.deleted_at IS NOT NULL)" : "true";
   const statement = db.prepare(`
     INSERT INTO ${table} AS old (${columns.join(", ")}, changed_ms)
-    SELECT ${columns.map((key) => `value ->> '$.${key}'`).join(", ")}, ${clockValue}
+    SELECT ${columns.map((key) => `value ->> '$.${key}'`).join(", ")}, ${nextClock}
     FROM json_each(?) WHERE true
     ON CONFLICT(id) DO UPDATE SET
       ${data.map((key) => `${key} = excluded.${key}`).join(", ")},
@@ -134,14 +135,14 @@ function upsertRows(
     const bytes = encoder.encode(value).byteLength;
     if (bytes + 2 > limit) throw new InputError("单条记录超过了 D1 的 2 MB 上限");
     if (size + bytes > limit) {
-      statements.push(statement.bind("[" + chunk.join(",") + "]"));
+      statements.push(statement.bind(time, "[" + chunk.join(",") + "]"));
       chunk = [];
       size = 2;
     }
     chunk.push(value);
     size += bytes + 1;
   }
-  if (chunk.length) statements.push(statement.bind("[" + chunk.join(",") + "]"));
+  if (chunk.length) statements.push(statement.bind(time, "[" + chunk.join(",") + "]"));
   return statements;
 }
 
@@ -166,6 +167,7 @@ const readState = `
   FROM buckme_meta WHERE id = 1`;
 
 function syncState(row: Fields, versioned = false) {
+  if (!Number.isSafeInteger(row.mac_fund_cents)) throw new Conflict("buckme_vault_out_of_range");
   const times = [String(row.budget_updated_at), new Date(Number(row.ledger_ms)).toISOString()];
   if (row.mirror_updated_at) times.push(String(row.mirror_updated_at));
   const vault: BuckMeVaultSummaryDTO = {
@@ -255,9 +257,10 @@ async function push(db: D1Database, body: Fields, versioned: boolean, headers: H
       if (catalog.get(item.category_id)?.kind !== expected) throw new InputError("流水分类不存在或收支方向不符");
     }
   }
-  const txs = upsertRows(db, "buckme_transactions", transactions, versioned);
-  const cats = upsertRows(db, "buckme_categories", categories, versioned);
-  const writes = [advanceClock(db), ...txs, ...cats];
+  const time = Date.now();
+  const txs = upsertRows(db, "buckme_transactions", transactions, versioned, time);
+  const cats = upsertRows(db, "buckme_categories", categories, versioned, time);
+  const writes = [...txs, ...cats, advanceClock(db, time)];
   if (body.monthly_budget_cents !== undefined) {
     const budget = integer(body.monthly_budget_cents, "monthly_budget_cents", 0);
     writes.push(db.prepare(`UPDATE buckme_meta SET monthly_budget_cents = ?1,
@@ -276,8 +279,8 @@ async function push(db: D1Database, body: Fields, versioned: boolean, headers: H
   }
   return {
     ...syncState(state, versioned),
-    accepted_tx_ids: acceptedIds(1, txs.length),
-    accepted_category_ids: acceptedIds(1 + txs.length, cats.length),
+    accepted_tx_ids: acceptedIds(0, txs.length),
+    accepted_category_ids: acceptedIds(txs.length, cats.length),
   };
 }
 
@@ -290,8 +293,7 @@ async function mirrorVault(db: D1Database, body: Fields, versioned: boolean) {
   const allocated = integer(body.tutoring_allocated_cents, "tutoring_allocated_cents", 0);
   if (versioned) {
     const reconciled = integer(body.reconciled_ledger_cents, "reconciled_ledger_cents");
-    const [, applied, state] = await db.batch<Fields>([
-      advanceClock(db),
+    const [applied, , state] = await db.batch<Fields>([
       db.prepare(`UPDATE buckme_meta SET mac_fund_cents = ?1, mirror_ledger_cents = ?2,
           tutoring_earned_cents = ?3, tutoring_allocated_cents = ?4, mirror_updated_at = ?5,
           mirror_cursor_ms = CASE WHEN mirror_updated_at = ?5 THEN mirror_cursor_ms ELSE cursor_ms END
@@ -299,6 +301,7 @@ async function mirrorVault(db: D1Database, body: Fields, versioned: boolean) {
           OR (mirror_updated_at = ?5 AND mac_fund_cents = ?1 AND mirror_ledger_cents = ?2
             AND tutoring_earned_cents = ?3 AND tutoring_allocated_cents = ?4))
         RETURNING id`).bind(macFund, reconciled, earned, allocated, updated),
+      advanceClock(db),
       db.prepare(readState),
     ]);
     if (!applied.results.length) throw new Conflict("金库快照已过期或同一时刻的内容不一致，请重新核对");
@@ -313,7 +316,6 @@ async function mirrorVault(db: D1Database, body: Fields, versioned: boolean) {
     if (ambiguous) throw new Conflict("首次发布前请提供快照已核对的流水净额 reconciled_ledger_cents");
   }
   const results = await db.batch<Fields>([
-    advanceClock(db),
     // A new PC total already includes reconciled ledger transfers. Replaying it must keep newer phone edits.
     db.prepare(`UPDATE buckme_meta SET mirror_ledger_cents = coalesce(?3,
         CASE WHEN mirror_updated_at IS NULL THEN 0
@@ -328,6 +330,7 @@ async function mirrorVault(db: D1Database, body: Fields, versioned: boolean) {
       .bind(macFund, earned, allocated, updated, updated),
     db.prepare(`UPDATE buckme_meta SET monthly_budget_cents = ?, budget_updated_at = ? WHERE id = 1
       AND rtrim(?, 'Z') >= rtrim(budget_updated_at, 'Z')`).bind(integer(body.monthly_budget_cents, "monthly_budget_cents", 0), updated, updated),
+    advanceClock(db),
     db.prepare(readState),
   ]);
   return syncState(results.at(-1)!.results[0]);
@@ -412,14 +415,15 @@ async function quickLog(env: Env, body: Fields, limited: boolean) {
     const hint = await suggestReceipt(env, key, raw, kind);
     if (hint && (hint.amountCents === null || hint.amountCents === amount)) suggestedCategory = hint.categoryId;
   }
-  const [, inserted, found] = await db.batch<Fields>([
-    advanceClock(db),
+  const time = Date.now();
+  const [inserted, , found] = await db.batch<Fields>([
     db.prepare(`INSERT INTO buckme_transactions (${txColumns.join(", ")}, changed_ms)
       SELECT ?, ?, ?, coalesce((SELECT id FROM buckme_categories WHERE id = ? AND kind = ? AND is_archived = 0), ?),
-        ?, ?, ?, ?, NULL, ${clockValue}
+        ?, ?, ?, ?, NULL, ${nextClock}
       WHERE ?2 <> 'vault_out' OR (SELECT mac_fund_cents FROM (${readState})) >= ?3
       ON CONFLICT(id) DO NOTHING RETURNING id`)
-      .bind(id, type, amount, suggestedCategory, kind, cat, note, source, occurredAt, now),
+      .bind(id, type, amount, suggestedCategory, kind, cat, note, source, occurredAt, now, time),
+    advanceClock(db, time),
     stored,
   ]);
   if (!found.results.length) throw new Conflict("金库余额不足，请先核对存取记录");
@@ -499,6 +503,10 @@ export default {
       if (url.pathname === "/api/buckme/sync/vault-mirror") return json(await mirrorVault(env.DB, body, versioned || mirror));
       return await quickLog(env, body, quick);
     } catch (error) {
+      if (url.pathname.startsWith("/api/buckme/") && error instanceof Error
+        && /buckme_vault_out_of_range|integer overflow/i.test(error.message)) {
+        return json({ ok: false, error: "金库合计超出可精确记账的范围，请核对存取和快照", code: "vault_range" }, 409);
+      }
       if (error instanceof Conflict) return json({ ok: false, error: error.message }, 409);
       if (error instanceof InputError) return json({ ok: false, error: error.message }, 400);
       return json({ ok: false, error: "账本暂时读写失败，请稍后再试" }, 500);

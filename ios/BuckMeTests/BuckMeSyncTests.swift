@@ -75,6 +75,46 @@ final class BuckMeSyncTests: XCTestCase {
     }
 
     @MainActor
+    func testRangeConflictKeepsLocalRowsAndPreviousCursor() async throws {
+        let container = try ModelContainer(for: BuckMeTransaction.self, BuckMeCategory.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "buckme.range." + UUID().uuidString))
+        let manager = SyncManager(defaults: defaults, readToken: { _ in "fixture" }, transport: { request in
+            let posting = request.httpMethod == "POST"
+            let response = HTTPURLResponse(url: request.url!, statusCode: posting ? 409 : 200,
+                                           httpVersion: nil, headerFields: nil)!
+            let body = posting ? ["code": "vault_range"] as [String: Any] : self.snapshot(ledger: "aaaa")
+            return (try JSONSerialization.data(withJSONObject: body), response)
+        })
+        let cursor = "2026-09-01T00:00:00.000Z"
+        manager.config = SyncConfig(baseURLString: "https://fixture.example", lastSyncAt: cursor, remoteMacFundCents: 123)
+        manager.config.ledgerId = "aaaa"
+        let row = BuckMeTransaction(typeRaw: "vault_in", amountCents: LedgerAmount.maximum, categoryId: "vault_transfer")
+        container.mainContext.insert(row)
+        let result = await manager.syncNow(context: container.mainContext)
+        XCTAssertFalse(result)
+        XCTAssertTrue(row.needsSync)
+        XCTAssertEqual(manager.config.remoteMacFundCents, 123)
+        XCTAssertEqual(manager.config.lastSyncAt, cursor)
+        XCTAssertTrue(manager.lastStatusMessage.contains("金库合计超出"))
+    }
+
+    @MainActor
+    func testEmptyServerIsNotTrustedWhenBothRevisionsAreZeroButThePhoneHasAcknowledgedHistory() async throws {
+        let (manager, container) = try fixture { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            return self.snapshot(ledger: "aaaa", revision: 0, cents: 0)
+        }
+        manager.config.lastTransactionMs = 0
+        let context = container.mainContext
+        context.insert(BuckMeTransaction(typeRaw: "expense", amountCents: 123, categoryId: "food", needsSync: false))
+        let result = await manager.syncNow(context: context)
+        XCTAssertFalse(result)
+        XCTAssertEqual(manager.ledgerReview, "aaaa")
+        XCTAssertEqual(manager.config.remoteMacFundCents, 12_300)
+    }
+
+    @MainActor
     func testConflictingBudgetRequiresAChoiceBeforeUpload() async throws {
         let remote = snapshot(ledger: "aaaa", budget: 1500)
         let (manager, container) = try fixture { request in

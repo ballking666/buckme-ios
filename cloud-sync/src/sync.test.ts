@@ -88,6 +88,37 @@ describe("authentication and routing", () => {
 
 describe("sync", () => {
   const v2 = { "X-BuckMe-Protocol": "2" };
+  it("advances the catalog watermark exactly once even if there are no phone writes", async () => {
+    const first = (await call("sync/pull", undefined, v2)).data;
+    expect(first.categories.length).toBe(21);
+    const after = async () => (await call("sync/pull?since=" + first.server_time, undefined, v2)).data;
+    expect((await after()).categories).toEqual([]);
+    sqlite.exec(schema);
+    expect((await after()).categories).toEqual([]);
+  });
+
+  it("rolls back unsafe combined vault balances without rounding the response or saving unrelated rows", async () => {
+    const large = { ...tx, type: "vault_in", amount_cents: Number.MAX_SAFE_INTEGER, category_id: "vault_transfer" };
+    const first = await call("sync/push", { transactions: [large] });
+    expect(first.data.vault.mac_fund_cents).toBe(Number.MAX_SAFE_INTEGER);
+    const excess = { ...large, id: "two", amount_cents: 2 };
+    const attempt = await call("sync/push", { transactions: [excess, { ...tx, id: "unrelated" }] });
+    expect(attempt.status).toBe(409);
+    expect((await call("quick-log", { type: "vault_in", amount_cents: 2 })).status).toBe(409);
+    expect((await call("sync/vault-mirror", { ...vault, reconciled_ledger_cents: 0 })).status).toBe(409);
+    const current = (await call("sync/pull", undefined, v2)).data;
+    expect(current.server_time).toBe(first.data.server_time);
+    expect(current.transactions).toEqual([large]);
+    expect(current.vault.mac_fund_cents).toBe(Number.MAX_SAFE_INTEGER);
+    const offset = { ...excess, id: "out", type: "vault_out" };
+    expect((await call("sync/push", { transactions: [excess, offset] })).status).toBe(200);
+  });
+
+  it("does not round a negative vault conflict beyond the exact wire range", async () => {
+    const out = { ...tx, type: "vault_out", amount_cents: Number.MAX_SAFE_INTEGER, category_id: "vault_transfer" };
+    expect((await call("sync/push", { transactions: [out, { ...out, id: "more", amount_cents: 2 }] })).status).toBe(409);
+    expect((await call("sync/pull")).data.transactions).toEqual([]);
+  });
   it("does not overwrite a v2 edit with different content at exactly the same revision", async () => {
     const { data: state } = await call("sync/pull", undefined, v2);
     const headers = { ...v2, "X-BuckMe-Ledger": state.ledger_id };

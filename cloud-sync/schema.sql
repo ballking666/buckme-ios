@@ -89,6 +89,25 @@ UPDATE buckme_categories SET name = '兼职收入', icon = 'briefcase.fill', col
 UPDATE buckme_categories SET sort_order = 19 WHERE id = 'other_income' AND sort_order < 19 AND updated_at = '1970-01-01T00:00:00.000Z';
 UPDATE buckme_categories SET sort_order = 20 WHERE id = 'vault_transfer' AND sort_order < 20 AND updated_at = '1970-01-01T00:00:00.000Z';
 
+-- Seed changes must be included in the first read-only v2 cursor, even before the first push.
+UPDATE buckme_meta SET cursor_ms = (SELECT max(changed_ms) FROM buckme_categories)
+WHERE id = 1 AND cursor_ms < (SELECT max(changed_ms) FROM buckme_categories);
+
+-- The Worker advances the clock after applying the batch. Validate the final balance here, before
+-- SQLite hands any integers to JavaScript. An error rolls back the entire batch including its clock.
+CREATE TRIGGER IF NOT EXISTS buckme_check_vault_range BEFORE UPDATE OF cursor_ms ON buckme_meta
+WHEN EXISTS (
+  SELECT 1 FROM (
+    SELECT coalesce(sum(CASE type WHEN 'vault_in' THEN amount_cents ELSE -amount_cents END), 0) AS net
+    FROM buckme_transactions WHERE deleted_at IS NULL AND type IN ('vault_in', 'vault_out')
+  )
+  WHERE net NOT BETWEEN -9007199254740991 AND 9007199254740991
+     OR coalesce(NEW.mac_fund_cents, 0) + net - NEW.mirror_ledger_cents NOT BETWEEN -9007199254740991 AND 9007199254740991
+)
+BEGIN
+  SELECT RAISE(ABORT, 'buckme_vault_out_of_range');
+END;
+
 CREATE TABLE IF NOT EXISTS vessel_meta (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   cursor_ms INTEGER NOT NULL DEFAULT 0,

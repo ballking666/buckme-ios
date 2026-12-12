@@ -262,7 +262,7 @@ struct SyncConnection: Equatable {
 
 private enum SyncFailure: LocalizedError {
     case address, credentialsChanged, unauthorized, offline, timeout, connection, server(Int), response
-    case ledgerChanged, budgetChanged, conflict, vaultConflict, invalidAmount(String)
+    case ledgerChanged, budgetChanged, conflict, vaultConflict, vaultRange, invalidAmount(String)
 
     var errorDescription: String? {
         switch self {
@@ -277,6 +277,7 @@ private enum SyncFailure: LocalizedError {
         case .ledgerChanged: return "待核对。服务器账本已更换、回退或缺少记录。已暂停同步并保留本机数据。"
         case .budgetChanged: return "云端和本机预算都改过，请选择要保留的预算。"
         case .vaultConflict: return "记录已合并，金库出现负余额。请在账单核对存取记录并补正。"
+        case .vaultRange: return "金库合计超出精确记账范围，已暂停同步。请核对存取金额和电脑快照。"
         case .conflict: return "云端数据刚有变化，请重新同步并核对。"
         case let .invalidAmount(id): return "记录 \(id) 的金额无效，已跳过。请在账单的「待核对」中更正。"
         }
@@ -437,7 +438,11 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         }
         guard let http = response as? HTTPURLResponse else { throw SyncFailure.response }
         if [401, 403].contains(http.statusCode) { throw SyncFailure.unauthorized }
-        if http.statusCode == 409 { throw SyncFailure.conflict }
+        if http.statusCode == 409 {
+            struct Detail: Decodable { let code: String? }
+            if (try? JSONDecoder().decode(Detail.self, from: data))?.code == "vault_range" { throw SyncFailure.vaultRange }
+            throw SyncFailure.conflict
+        }
         guard (200..<300).contains(http.statusCode) else { throw SyncFailure.server(http.statusCode) }
         return data
     }
@@ -518,7 +523,11 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         repeat {
             let data = try await request("pull", base: base, token: token, since: since, page: page, probe: probe)
             let part = try await Task.detached { try SyncWire.decode(PullReply.self, from: data) }.value
-            guard part.ok, SyncWire.date(part.serverTime) != nil, part.vault.monthlyBudgetCents >= 0,
+            guard part.vault.macFundCents.magnitude <= UInt64(LedgerAmount.maximum) else { throw SyncFailure.vaultRange }
+            guard part.ok, SyncWire.date(part.serverTime) != nil,
+                  (0...LedgerAmount.maximum).contains(part.vault.monthlyBudgetCents),
+                  (0...LedgerAmount.maximum).contains(part.vault.tutoringEarnedCents),
+                  (0...LedgerAmount.maximum).contains(part.vault.tutoringAllocatedCents),
                   part.transactions.allSatisfy({ (1...LedgerAmount.maximum).contains($0.amountCents) && BuckMeTxType(rawValue: $0.type) != nil })
             else { throw SyncFailure.response }
             if let ledger = part.ledgerId {
@@ -546,6 +555,11 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         let rolledBack = (remote.lastTransactionMs ?? 0) < (config.lastTransactionMs ?? 0)
             || (config.lastSyncAt.flatMap(SyncWire.date) ?? .distantPast) > (SyncWire.date(remote.serverTime) ?? .distantPast)
         var missing = false
+        if config.lastSyncAt != nil, config.ledgerId != nil, remote.hasTransactions == false, !rolledBack {
+            var known = FetchDescriptor<BuckMeTransaction>(predicate: #Predicate { !$0.needsSync })
+            known.fetchLimit = 1
+            missing = try !context.fetch(known).isEmpty
+        }
         if config.lastSyncAt != nil && config.ledgerId == nil {
             // On the first upgrade or against an unversioned server compare the full set, including tombstones.
             let ids = Set(remote.transactions.map(\.id))
