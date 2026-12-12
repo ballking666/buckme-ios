@@ -49,10 +49,15 @@ final class BuckMeCoreTests: XCTestCase {
         XCTAssertEqual(engine.displayText, "0")
     }
 
-    func testCalculatorCapsOversizedOperandsAndResults() {
-        XCTAssertEqual(calculator(String(repeating: "9", count: 40)).currentCents, 99_999_999)
-        XCTAssertEqual(calculator("999999.99+0.01").currentCents, 99_999_999)
-        XCTAssertEqual(calculator("0-999999.99-1").currentCents, -99_999_999)
+    func testCalculatorNeverTurnsOverflowIntoAnotherPayment() {
+        XCTAssertEqual(calculator(String(repeating: "9", count: 40)).currentCents, 0)
+        XCTAssertEqual(calculator("999999.99+0.01").currentCents, 100_000_000)
+        XCTAssertEqual(calculator("0-999999.99-1").currentCents, -100_000_099)
+        for cents in [LedgerAmount.maximum - 1, LedgerAmount.maximum] {
+            XCTAssertEqual(calculator(LedgerAmount.editableYuan(cents)).currentCents, cents)
+        }
+        XCTAssertTrue(calculator(LedgerAmount.editableYuan(LedgerAmount.maximum + 1)).isOutOfRange)
+        XCTAssertTrue(calculator(LedgerAmount.editableYuan(LedgerAmount.maximum) + "+0.01").isOutOfRange)
     }
 
     func testWeChatReceiptRecognizesCoffeeAndIgnoresOrderNumber() {
@@ -345,7 +350,9 @@ final class BuckMeCoreTests: XCTestCase {
         for invalid in ["0", ".", "-1", "1.234", "1.2.3", "999999999999999999999"] {
             XCTAssertNil(LedgerAmount.cents(invalid))
         }
-        XCTAssertEqual(LedgerAmount.cents(LedgerAmount.editableYuan(.max)), Int64.max)
+        XCTAssertEqual(LedgerAmount.cents(LedgerAmount.editableYuan(LedgerAmount.maximum)), LedgerAmount.maximum)
+        XCTAssertNil(LedgerAmount.cents(LedgerAmount.editableYuan(LedgerAmount.maximum + 1)))
+        XCTAssertNil(LedgerAmount.cents(LedgerAmount.editableYuan(.max)))
     }
 
     func testBudgetWarningStartsAtEightyPercentAndCrossesOnTheNextCent() {

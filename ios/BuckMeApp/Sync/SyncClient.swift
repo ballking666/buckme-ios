@@ -7,6 +7,9 @@ struct SyncConfig: Codable {
     var monthlyBudgetCents: Int64 = 300_000
     var cycleStartDay: Int = 1
     var lastSyncAt: String?
+    var ledgerId: String?
+    var lastTransactionMs: Int64?
+    var budgetUpdatedAt: String?
     var remoteMacFundCents: Int64 = 0
     var remoteTutoringEarnedCents: Int64 = 0
     var remoteTutoringAllocatedCents: Int64 = 0
@@ -16,6 +19,7 @@ struct SyncConfig: Codable {
 
     enum CodingKeys: String, CodingKey {
         case baseURLString, monthlyBudgetCents, lastSyncAt, remoteMacFundCents
+        case ledgerId, lastTransactionMs, budgetUpdatedAt
         case remoteTutoringEarnedCents, remoteTutoringAllocatedCents, pendingBudgetCents
         case vaultGoalCents, vaultGoalName, cycleStartDay
     }
@@ -43,6 +47,9 @@ struct SyncConfig: Codable {
         monthlyBudgetCents = (try? c.decodeIfPresent(Int64.self, forKey: .monthlyBudgetCents)) ?? 300_000
         cycleStartDay = BillingCycle.clampedStartDay((try? c.decode(Int.self, forKey: .cycleStartDay)) ?? 1)
         lastSyncAt = try? c.decodeIfPresent(String.self, forKey: .lastSyncAt)
+        ledgerId = try c.decodeIfPresent(String.self, forKey: .ledgerId)
+        lastTransactionMs = try c.decodeIfPresent(Int64.self, forKey: .lastTransactionMs)
+        budgetUpdatedAt = try c.decodeIfPresent(String.self, forKey: .budgetUpdatedAt)
         remoteMacFundCents = (try? c.decodeIfPresent(Int64.self, forKey: .remoteMacFundCents)) ?? 0
         remoteTutoringEarnedCents = (try? c.decodeIfPresent(Int64.self, forKey: .remoteTutoringEarnedCents)) ?? 0
         remoteTutoringAllocatedCents = (try? c.decodeIfPresent(Int64.self, forKey: .remoteTutoringAllocatedCents)) ?? 0
@@ -202,9 +209,14 @@ private struct VaultSummary: Decodable {
 private struct PullReply: Decodable {
     let ok: Bool
     let serverTime: String
-    let transactions: [TransactionDTO]
+    var transactions: [TransactionDTO]
     let categories: [CategoryDTO]
     let vault: VaultSummary
+    let ledgerId: String?
+    let lastTransactionMs: Int64?
+    let budgetUpdatedAt: String?
+    let hasTransactions: Bool?
+    let nextPage: String?
 }
 
 struct SyncConnection: Equatable {
@@ -235,6 +247,7 @@ struct SyncConnection: Equatable {
 
 private enum SyncFailure: LocalizedError {
     case address, credentialsChanged, unauthorized, offline, timeout, connection, server(Int), response
+    case ledgerChanged, budgetChanged, conflict, vaultConflict, invalidAmount(String)
 
     var errorDescription: String? {
         switch self {
@@ -246,6 +259,11 @@ private enum SyncFailure: LocalizedError {
         case .connection: return "无法连接服务器，请检查地址和网络。"
         case let .server(status): return "同步失败（HTTP \(status)）。"
         case .response: return "服务器返回格式有误，本地记录未受影响。"
+        case .ledgerChanged: return "待核对。服务器账本已更换、回退或缺少记录。已暂停同步并保留本机数据。"
+        case .budgetChanged: return "云端和本机预算都改过，请选择要保留的预算。"
+        case .vaultConflict: return "记录已合并，金库出现负余额。请在账单核对存取记录并补正。"
+        case .conflict: return "云端数据刚有变化，请重新同步并核对。"
+        case let .invalidAmount(id): return "记录 \(id) 金额超限，请在账单中更正后重试。"
         }
     }
 }
@@ -269,6 +287,9 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
     @Published var isSyncing = false
     @Published var lastStatusMessage = "就绪"
     @Published private(set) var lastConnectionSucceeded: Bool?
+    @Published private(set) var ledgerReview: String?
+    @Published private(set) var budgetConflict: (cents: Int64, version: String)?
+    private var approvedReplacement: String?
 
     private static let configKey = "buckme.sync.config"
     private let defaults: UserDefaults
@@ -317,6 +338,9 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         }
         connectionVersion += 1
         lastConnectionSucceeded = nil
+        ledgerReview = nil
+        approvedReplacement = nil
+        budgetConflict = nil
         lastStatusMessage = draft.address.isEmpty ? "已关闭双端同步" : "同步设置已保存"
         guard switching else { return }
         config = SyncConfig(baseURLString: draft.address, monthlyBudgetCents: config.monthlyBudgetCents,
@@ -365,13 +389,25 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
             vaultGoalCents: config.vaultGoalCents, vaultGoalName: config.vaultGoalName, cycleStartDay: config.cycleStartDay, mood: mood)
     }
 
-    private func request(_ action: String, base: URL, token: String, since: String? = nil, body: Data? = nil) async throws -> Data {
+    private func request(_ action: String, base: URL, token: String, since: String? = nil, page: String? = nil, probe: Bool = false,
+                         body: Data? = nil, head: PullReply? = nil) async throws -> Data {
         let url = base.appendingPathComponent("api/buckme").appendingPathComponent(action == "health" ? action : "sync/" + action)
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw SyncFailure.address }
-        if let since { parts.queryItems = [URLQueryItem(name: "since", value: since)] }
+        var query: [URLQueryItem] = []
+        if let since { query.append(URLQueryItem(name: "since", value: since)) }
+        if action == "pull" { query.append(URLQueryItem(name: "limit", value: "500")) }
+        if probe { query.append(URLQueryItem(name: "probe", value: "1")) }
+        if let page { query.append(URLQueryItem(name: "page", value: page)) }
+        if !query.isEmpty { parts.queryItems = query }
         guard let endpoint = parts.url else { throw SyncFailure.address }
         var request = URLRequest(url: endpoint)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("2", forHTTPHeaderField: "X-BuckMe-Protocol")
+        if let head, let ledger = head.ledgerId {
+            request.setValue(ledger, forHTTPHeaderField: "X-BuckMe-Ledger")
+            request.setValue(head.budgetUpdatedAt, forHTTPHeaderField: "X-BuckMe-Budget")
+            request.setValue(head.lastTransactionMs.map { String($0) }, forHTTPHeaderField: "X-BuckMe-Last-Transaction")
+        }
         if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         if let body {
             request.httpMethod = "POST"
@@ -390,6 +426,7 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         }
         guard let http = response as? HTTPURLResponse else { throw SyncFailure.response }
         if [401, 403].contains(http.statusCode) { throw SyncFailure.unauthorized }
+        if http.statusCode == 409 { throw SyncFailure.conflict }
         guard (200..<300).contains(http.statusCode) else { throw SyncFailure.server(http.statusCode) }
         return data
     }
@@ -445,21 +482,105 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         return await task.value
     }
 
+    func approveReconciliation() {
+        guard !isSyncing else { return }
+        approvedReplacement = ledgerReview
+    }
+
+    func resolveBudget(useCloud: Bool) {
+        guard !isSyncing, let conflict = budgetConflict else { return }
+        var next = config
+        if useCloud {
+            next.monthlyBudgetCents = conflict.cents
+            next.pendingBudgetCents = nil
+        }
+        next.budgetUpdatedAt = conflict.version
+        config = next
+        budgetConflict = nil
+    }
+
+    private func pull(base: URL, token: String, since: String?, probe: Bool = false) async throws -> PullReply {
+        var page: String?
+        var received: PullReply?
+        var pages = Set<String>()
+        repeat {
+            let data = try await request("pull", base: base, token: token, since: since, page: page, probe: probe)
+            let part = try await Task.detached { try SyncWire.decode(PullReply.self, from: data) }.value
+            guard part.ok, SyncWire.date(part.serverTime) != nil, part.vault.monthlyBudgetCents >= 0,
+                  part.transactions.allSatisfy({ (1...LedgerAmount.maximum).contains($0.amountCents) && BuckMeTxType(rawValue: $0.type) != nil })
+            else { throw SyncFailure.response }
+            if let ledger = part.ledgerId {
+                guard !ledger.isEmpty, ledger.count <= 128, ledger.allSatisfy({ $0.isHexDigit || $0 == "-" }),
+                      part.lastTransactionMs != nil, part.hasTransactions != nil,
+                      let version = part.budgetUpdatedAt, SyncWire.date(version) != nil else { throw SyncFailure.response }
+            }
+            if received == nil {
+                received = part
+            } else {
+                guard part.ledgerId == received?.ledgerId, part.serverTime == received?.serverTime else { throw SyncFailure.conflict }
+                received?.transactions.append(contentsOf: part.transactions)
+            }
+            page = part.nextPage
+            if let page, !pages.insert(page).inserted { throw SyncFailure.response }
+        } while page != nil
+        guard let result = received else { throw SyncFailure.response }
+        return result
+    }
+
+    private func checkLedger(_ remote: PullReply, context: ModelContext, approval: String?) throws {
+        let id = remote.ledgerId ?? "legacy"
+        if approval == id, remote.ledgerId != nil { return }
+        let replaced = config.ledgerId != nil && remote.ledgerId != config.ledgerId
+        let rolledBack = (remote.lastTransactionMs ?? 0) < (config.lastTransactionMs ?? 0)
+            || (config.lastSyncAt.flatMap(SyncWire.date) ?? .distantPast) > (SyncWire.date(remote.serverTime) ?? .distantPast)
+        var missing = false
+        if config.lastSyncAt != nil && config.ledgerId == nil {
+            // On the first upgrade or against an unversioned server compare the full set, including tombstones.
+            let ids = Set(remote.transactions.map(\.id))
+            let known = try context.fetch(FetchDescriptor<BuckMeTransaction>(predicate: #Predicate { !$0.needsSync }))
+            missing = known.contains { !ids.contains($0.id) } || (ids.isEmpty && remote.vault.macFundCents == 0
+                && config.remoteMacFundCents != 0)
+        }
+        if replaced || rolledBack || missing || (approval != nil && approval != id) {
+            ledgerReview = id
+            throw SyncFailure.ledgerChanged
+        }
+    }
+
     private func syncOnce(context: ModelContext) async throws -> Bool {
         guard let base = SyncConnection(address: config.baseURLString).url else { throw SyncFailure.address }
         let token = try readToken(account)
         let version = connectionVersion
-        var cursor = config.lastSyncAt
+        let approval = approvedReplacement
+        approvedReplacement = nil
+        var cursor = approval == nil ? config.lastSyncAt : nil
         let budget = config.pendingBudgetCents
         if context.hasChanges { try context.save() }
-        let txs = try context.fetch(FetchDescriptor<BuckMeTransaction>())
+        var descriptor = FetchDescriptor<BuckMeTransaction>()
+        if cursor != nil { descriptor.predicate = #Predicate { $0.needsSync } }
+        let txs = try context.fetch(descriptor)
         let cats = try context.fetch(FetchDescriptor<BuckMeCategory>())
-        let sent = SyncPush(transactions: txs.filter { cursor == nil || $0.needsSync }.map(TransactionDTO.init),
+        let sent = SyncPush(transactions: txs.map(TransactionDTO.init),
                             categories: cats.filter { cursor == nil || $0.syncedAt != $0.updatedAt }.map(CategoryDTO.init),
                             monthlyBudgetCents: budget)
+        let writing = !sent.transactions.isEmpty || !sent.categories.isEmpty || budget != nil
+        let legacyCheck = config.ledgerId == nil && cursor != nil
+        let head = try await pull(base: base, token: token, since: legacyCheck ? nil : cursor,
+                                  probe: writing && !legacyCheck)
+        guard version == connectionVersion else { throw SyncFailure.credentialsChanged }
+        try checkLedger(head, context: context, approval: approval)
+        if let budget, budget != head.vault.monthlyBudgetCents, let remote = head.budgetUpdatedAt,
+           config.budgetUpdatedAt != remote, remote != "1970-01-01T00:00:00.000Z" {
+            budgetConflict = (head.vault.monthlyBudgetCents, remote)
+            throw SyncFailure.budgetChanged
+        }
+        if let invalid = sent.transactions.first(where: { !(1...LedgerAmount.maximum).contains($0.amountCents) }) {
+            throw SyncFailure.invalidAmount(invalid.id)
+        }
         var acceptedTx = Set<String>(), acceptedCats = Set<String>()
-        if !sent.transactions.isEmpty || !sent.categories.isEmpty || budget != nil {
-            let data = try await request("push", base: base, token: token, body: SyncWire.encode(sent))
+        if writing {
+            let body = try await Task.detached { try SyncWire.encode(sent) }.value
+            let data = try await request("push", base: base, token: token, body: body, head: head)
             let ack = try SyncWire.decode(PushReply.self, from: data)
             guard ack.ok else { throw SyncFailure.response }
             acceptedTx = Set(ack.acceptedTxIds)
@@ -469,16 +590,20 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
                sent.categories.contains(where: { !acceptedCats.contains($0.id) }) { cursor = nil }
         }
         guard version == connectionVersion else { throw SyncFailure.credentialsChanged }
-        let data = try await request("pull", base: base, token: token, since: cursor)
-        let pull = try SyncWire.decode(PullReply.self, from: data)
+        let pull = writing ? try await self.pull(base: base, token: token, since: legacyCheck ? nil : cursor) : head
         guard version == connectionVersion else { throw SyncFailure.credentialsChanged }
-        guard pull.ok, SyncWire.date(pull.serverTime) != nil, pull.vault.monthlyBudgetCents >= 0,
-              pull.transactions.allSatisfy({ $0.amountCents > 0 && BuckMeTxType(rawValue: $0.type) != nil })
-        else { throw SyncFailure.response }
+        guard pull.ledgerId == head.ledgerId else { throw SyncFailure.ledgerChanged }
+        if writing { try checkLedger(pull, context: context, approval: approval) }
 
-        // A save may have happened while either request was in flight. Re-fetch before acknowledging.
+        // Re-fetch only touched IDs after the network wait. An edit in flight must survive its earlier acknowledgement.
         if context.hasChanges { try context.save() }
-        var rows = Dictionary(uniqueKeysWithValues: try context.fetch(FetchDescriptor<BuckMeTransaction>()).map { ($0.id, $0) })
+        var rows: [String: BuckMeTransaction] = [:]
+        let ids = Array(acceptedTx.union(pull.transactions.map(\.id)))
+        for start in stride(from: 0, to: ids.count, by: 500) {
+            let chunk = Array(ids[start..<min(start + 500, ids.count)])
+            let filter = #Predicate<BuckMeTransaction> { chunk.contains($0.id) }
+            for row in try context.fetch(FetchDescriptor(predicate: filter)) { rows[row.id] = row }
+        }
         var categories = Dictionary(uniqueKeysWithValues: try context.fetch(FetchDescriptor<BuckMeCategory>()).map { ($0.id, $0) })
         var editedTx = Set<String>(), editedCats = Set<String>()
         for tx in sent.transactions where acceptedTx.contains(tx.id) {
@@ -500,7 +625,9 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         for tx in pull.transactions {
             if let row = rows[tx.id] {
                 row.syncedVaultContributionCents = tx.vaultContribution
-                if wins(tx.updatedAt, row.updatedAt, edited: editedTx.contains(tx.id)) { tx.apply(to: row) }
+                let staleRestore = row.deletedAt != nil && tx.deletedAt == nil && SyncWire.micros(tx.updatedAt) == SyncWire.micros(row.updatedAt)
+                if staleRestore { row.needsSync = true }
+                else if wins(tx.updatedAt, row.updatedAt, edited: editedTx.contains(tx.id)) { tx.apply(to: row) }
             } else {
                 let row = BuckMeTransaction(id: tx.id, typeRaw: tx.type, amountCents: tx.amountCents, categoryId: tx.categoryId)
                 tx.apply(to: row)
@@ -521,6 +648,9 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         do { try context.save() } catch { context.rollback(); throw error }
         var next = config
         next.lastSyncAt = pull.serverTime
+        next.ledgerId = pull.ledgerId
+        next.lastTransactionMs = pull.lastTransactionMs
+        next.budgetUpdatedAt = pull.budgetUpdatedAt
         next.remoteMacFundCents = pull.vault.macFundCents
         next.remoteTutoringEarnedCents = pull.vault.tutoringEarnedCents
         next.remoteTutoringAllocatedCents = pull.vault.tutoringAllocatedCents
@@ -528,8 +658,13 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
             next.monthlyBudgetCents = pull.vault.monthlyBudgetCents
             next.pendingBudgetCents = nil
         }
+        let refresh = !ids.isEmpty || config.remoteMacFundCents != next.remoteMacFundCents
+            || config.monthlyBudgetCents != next.monthlyBudgetCents || config.lastSyncAt == nil
         config = next
-        refreshWidget(transactions: Array(rows.values))
+        ledgerReview = nil
+        budgetConflict = nil
+        if refresh { refreshWidget(transactions: try context.fetch(FetchDescriptor<BuckMeTransaction>())) }
+        if pull.vault.macFundCents < 0 { throw SyncFailure.vaultConflict }
         return next.pendingBudgetCents != nil || rows.values.contains(where: \.needsSync)
             || categories.values.contains(where: { $0.syncedAt != $0.updatedAt })
     }

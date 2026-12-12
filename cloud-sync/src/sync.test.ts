@@ -27,6 +27,7 @@ interface Reply {
   ledger_id: string;
   budget_updated_at: string;
   last_transaction_ms: number;
+  next_page?: string;
   has_transactions: boolean;
 }
 
@@ -87,6 +88,26 @@ describe("authentication and routing", () => {
 
 describe("sync", () => {
   const v2 = { "X-BuckMe-Protocol": "2" };
+  it("pages a shared revision by ID and delivers edits during paging in the next delta", async () => {
+    const rows = ["a", "b", "c", "d", "e"].map(id => ({ ...tx, id }));
+    await call("sync/push", { transactions: rows });
+    const probe = await call("sync/pull?probe=1", undefined, v2);
+    expect(probe.data).toMatchObject({ transactions: [], categories: [], has_transactions: true });
+    const first = (await call("sync/pull?limit=2", undefined, v2)).data;
+    expect(first.transactions.map(row => row.id)).toEqual(["a", "b"]);
+    expect(first.next_page).toBeTruthy();
+    await call("sync/push", { transactions: ["c", "f"].map(id => ({ ...tx, id, amount_cents: 777 })) });
+    const second = (await call("sync/pull?limit=2&page=" + encodeURIComponent(first.next_page!), undefined, v2)).data;
+    expect(second.transactions.map(row => row.id)).toEqual(["d", "e"]);
+    expect(second.categories).toEqual([]);
+    expect(second.server_time).toBe(first.server_time);
+    expect(second.next_page).toBeUndefined();
+    const edits = (await call("sync/pull?since=" + first.server_time, undefined, v2)).data;
+    expect(edits.transactions.map(row => row.id)).toEqual(["c", "f"]);
+    expect(edits.transactions.map(row => row.amount_cents)).toEqual([777, 777]);
+    expect((await call("sync/pull?limit=bogus", undefined, v2)).status).toBe(400);
+    expect((await call("sync/pull?limit=2&page=oops", undefined, v2)).status).toBe(400);
+  });
   it("binds writes to a stable ledger, including after migration and a database replacement", async () => {
     const state = (await call("health", undefined, v2)).data;
     expect(state.ledger_id).toMatch(/^[a-f0-9]{32}$/);

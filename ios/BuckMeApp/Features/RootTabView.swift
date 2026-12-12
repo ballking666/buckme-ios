@@ -69,9 +69,10 @@ struct RootTabView: View {
 enum LedgerBook {
     static weak var appContainer: ModelContainer?
 
-    static func monthRows(_ rows: [BuckMeTransaction], containing date: Date, startDay: Int? = nil) -> [BuckMeTransaction] {
+    static func monthRows(_ rows: [BuckMeTransaction], containing date: Date, startDay: Int? = nil,
+                          now: Date = .now) -> [BuckMeTransaction] {
         let cycle = BillingCycle.interval(containing: date, startDay: startDay ?? SyncManager.shared.config.cycleStartDay)
-        return rows.filter { $0.deletedAt == nil && BillingCycle.contains($0.occurredAt, in: cycle) }
+        return rows.filter { $0.deletedAt == nil && $0.occurredAt <= now && BillingCycle.contains($0.occurredAt, in: cycle) }
     }
 
     static func total(_ type: BuckMeTxType, in rows: [BuckMeTransaction]) -> Int64 {
@@ -87,17 +88,38 @@ enum LedgerBook {
         )
     }
 
+    static func permitsVaultChange(balance: Int64, delta: Int64) -> Bool {
+        let (after, overflow) = balance.addingReportingOverflow(delta)
+        return !overflow && after >= min(0, balance)
+    }
+
+    // Keep an explicit deletion excluded even when an older aggregate still includes the lesson.
+    static func tutoringCoverage(in rows: [BuckMeTransaction], earned: Int64) -> (unitemized: Int64, review: Bool) {
+        let lessons = rows.filter { $0.sourceRaw == "vessel_tutoring" && $0.typeRaw == BuckMeTxType.income.rawValue }
+        let gross = lessons.reduce(Int64(0)) { $0 + $1.amountCents }
+        return (max(0, earned - gross), !lessons.isEmpty && earned > 0
+            && (gross != earned || lessons.contains { $0.deletedAt != nil }))
+    }
+
     static func checkingBalance(in rows: [BuckMeTransaction], tutoringEarned: Int64, tutoringAllocated: Int64) -> Int64 {
         // 电脑可能只发家教汇总，也可能发逐节课的收入。已划进储蓄的课费不能再算活期。
-        let hasTutoringRows = rows.contains { $0.sourceRaw == "vessel_tutoring" && $0.typeRaw == BuckMeTxType.income.rawValue }
-        let income = total(.income, in: rows) + (hasTutoringRows ? 0 : tutoringEarned)
-        return income - tutoringAllocated - total(.expense, in: rows) - total(.vaultIn, in: rows) + total(.vaultOut, in: rows)
+        let now = Date()
+        let actual = rows.filter { $0.occurredAt <= now }
+        let coverage = tutoringCoverage(in: actual, earned: tutoringEarned)
+        let income = total(.income, in: actual) + coverage.unitemized
+        return income - tutoringAllocated - total(.expense, in: actual) - total(.vaultIn, in: actual) + total(.vaultOut, in: actual)
     }
 
     static func record(_ type: BuckMeTxType, cents: Int64, categoryID: String, note: String,
                        source: String = "manual", date: Date = .now,
-                       in context: ModelContext, sync: Bool = true) throws {
-        let row = BuckMeTransaction(typeRaw: type.rawValue, amountCents: cents, categoryId: categoryID,
+                       in context: ModelContext, sync: Bool = true, id: String = UUID().uuidString) throws {
+        guard (1...LedgerAmount.maximum).contains(cents) else { throw LedgerError.invalidAmount }
+        if type == .vaultOut || type == .vaultIn {
+            let rows = try context.fetch(FetchDescriptor<BuckMeTransaction>())
+            guard permitsVaultChange(balance: vaultBalance(in: rows), delta: type == .vaultIn ? cents : -cents)
+            else { throw LedgerError.insufficientVault }
+        }
+        let row = BuckMeTransaction(id: id, typeRaw: type.rawValue, amountCents: cents, categoryId: categoryID,
                                     note: note, sourceRaw: source, occurredAt: date)
         context.insert(row)
         try save(context, sync: sync)
@@ -126,7 +148,19 @@ enum LedgerBook {
     }
 }
 
+enum LedgerError: LocalizedError {
+    case invalidAmount, insufficientVault
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidAmount: return "金额超出可记账范围，请核对后重试。"
+        case .insufficientVault: return "改动后金库余额不足，请先核对存取记录。"
+        }
+    }
+}
+
 enum LedgerAmount {
+    static let maximum: Int64 = 9_007_199_254_740_991
     static func cents(_ text: String, allowZero: Bool = false) -> Int64? {
         let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
@@ -136,7 +170,7 @@ enum LedgerAmount {
         let fraction = parts.count == 2 ? String(parts[1]) : ""
         guard fraction.count <= 2 else { return nil }
         let digits = String(parts[0]) + fraction + String(repeating: "0", count: 2 - fraction.count)
-        guard let cents = Int64(digits), cents > 0 || allowZero else { return nil }
+        guard let cents = Int64(digits), cents <= maximum, cents > 0 || allowZero else { return nil }
         return cents
     }
 

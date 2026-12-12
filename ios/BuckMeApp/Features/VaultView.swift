@@ -39,6 +39,10 @@ struct VaultView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     checkingCard
+                    if balance < 0 {
+                        Label("金库待核对。合并的存取记录出现负余额，请在账单检查取款或补记存入。已暂停取出。", systemImage: "exclamationmark.triangle")
+                            .font(.subheadline).foregroundStyle(BuckMeTheme.danger)
+                    }
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(alignment: .center, spacing: 8) {
                             Text(goalName).font(.headline)
@@ -106,6 +110,7 @@ struct VaultView: View {
         let monthRows = LedgerBook.monthRows(transactions, containing: .now)
         let monthNet = LedgerBook.total(.income, in: monthRows) - LedgerBook.total(.expense, in: monthRows)
         let hasTutoring = sync.config.remoteTutoringEarnedCents > 0
+        let coverage = LedgerBook.tutoringCoverage(in: transactions, earned: sync.config.remoteTutoringEarnedCents)
         return BuckMeHeroCard(padding: 19) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 7) {
@@ -128,6 +133,14 @@ struct VaultView: View {
                         .monospacedDigit()
                 }
                 .font(.footnote.weight(.semibold)).padding(.top, 7)
+                if hasTutoring {
+                    Text("已划拨 \(privacy.mask(CurrencyFormat.groupedYuan(sync.config.remoteTutoringAllocatedCents))) · 未列明细 \(privacy.mask(CurrencyFormat.groupedYuan(coverage.unitemized)))")
+                        .font(.caption)
+                    if coverage.review {
+                        Text("课费待核对。仅补计汇总中未列明细的部分，已删除课费不重复补回。")
+                            .font(.caption)
+                    }
+                }
             }
         }
     }
@@ -379,6 +392,7 @@ private struct VaultHoldButton: View {
     @State private var holdTask: Task<Void, Never>? = nil
     @State private var warnings: Task<Void, Never>? = nil
     @State private var completedThisPress = false
+    @State private var confirmsAccessibleDeposit = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -415,13 +429,14 @@ private struct VaultHoldButton: View {
         .simultaneousGesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
-                    guard enabled, scenePhase == .active else {
+                    guard enabled, scenePhase == .active, !confirmsAccessibleDeposit else {
                         cancelHold(resetCompleted: false)
                         return
                     }
                     let moved = abs(value.translation.width) > 14 || abs(value.translation.height) > 14
                     if moved {
                         cancelHold(resetCompleted: false)
+                        completedThisPress = true
                     } else if started == nil && !completedThisPress {
                         beginHold()
                     }
@@ -432,13 +447,28 @@ private struct VaultHoldButton: View {
         )
         .allowsHitTesting(enabled)
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { cancelHold(resetCompleted: true) }
+            if phase != .active {
+                confirmsAccessibleDeposit = false
+                cancelHold(resetCompleted: true)
+            }
         }
+        .onChange(of: enabled) { _, value in if !value { cancelHold(resetCompleted: true) } }
         .onDisappear { cancelHold(resetCompleted: true) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
-        .accessibilityHint(withdrawal ? "按住三秒后确认取款" : "按满进度条即可锁入，提前松手自动取消")
+        .accessibilityHint(withdrawal ? "激活后输入取出金额并确认" : "激活后确认存入，或按住直至进度完成")
         .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            guard enabled, scenePhase == .active, !completedThisPress, started == nil else { return }
+            if withdrawal { action() } else { confirmsAccessibleDeposit = true }
+        }
+        .alert("确认将所选金额存入金库？", isPresented: $confirmsAccessibleDeposit) {
+            Button("取消", role: .cancel) {}
+            Button("确认存入") {
+                guard enabled, scenePhase == .active else { return }
+                action()
+            }
+        }
     }
 
     private func beginHold() {
@@ -462,7 +492,7 @@ private struct VaultHoldButton: View {
         let targetDuration = duration
         holdTask = Task { @MainActor in
             do { try await Task.sleep(for: .seconds(targetDuration)) } catch { return }
-            guard !Task.isCancelled, started == startTime, scenePhase == .active else { return }
+            guard !Task.isCancelled, enabled, started == startTime, scenePhase == .active else { return }
             completedThisPress = true
             cancelHold(resetCompleted: false)
             action()

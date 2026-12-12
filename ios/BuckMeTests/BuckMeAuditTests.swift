@@ -5,6 +5,56 @@ import XCTest
 
 final class BuckMeAuditTests: XCTestCase {
     @MainActor
+    func testPartialTutoringAndDeletionDoNotToggleTheWholeAggregate() {
+        let lesson = BuckMeTransaction(typeRaw: "income", amountCents: 2000, categoryId: "tutoring_income", sourceRaw: "vessel_tutoring")
+        let other = BuckMeTransaction(typeRaw: "income", amountCents: 8000, categoryId: "tutoring_income", sourceRaw: "vessel_tutoring")
+        func balance(_ rows: [BuckMeTransaction]) -> Int64 {
+            LedgerBook.checkingBalance(in: rows, tutoringEarned: 10000, tutoringAllocated: 1000)
+        }
+        XCTAssertEqual(balance([]), 9000)
+        XCTAssertEqual(balance([lesson]), 9000)
+        XCTAssertEqual(balance([other, lesson]), 9000)
+        lesson.deletedAt = .now
+        XCTAssertEqual(balance([lesson]), 7000)
+        XCTAssertEqual(balance([lesson, other]), 7000)
+        XCTAssertTrue(LedgerBook.tutoringCoverage(in: [lesson, other], earned: 10000).review)
+        lesson.deletedAt = nil
+        XCTAssertEqual(balance([lesson, other]), 9000)
+    }
+
+    @MainActor
+    func testVaultEditDeleteAndUndoCannotMakeAnOverdraftWorse() {
+        for delta: Int64 in [-3000, -10000, -8000] {
+            XCTAssertFalse(LedgerBook.permitsVaultChange(balance: 2000, delta: delta))
+        }
+        XCTAssertTrue(LedgerBook.permitsVaultChange(balance: 2000, delta: -2000))
+        XCTAssertFalse(LedgerBook.permitsVaultChange(balance: -6000, delta: -1))
+        XCTAssertTrue(LedgerBook.permitsVaultChange(balance: -6000, delta: 1))
+        XCTAssertFalse(LedgerBook.permitsVaultChange(balance: .max, delta: 1))
+    }
+
+    @MainActor
+    func testUnsetBudgetFutureTransactionsAndSmallGoals() throws {
+        let unset = BuckMeLedgerService.riskProfile(monthExpenseCents: 1, budgetCents: 0)
+        XCTAssertFalse(unset.isOverBudget)
+        XCTAssertEqual(unset.title, "未设预算")
+        let now = try XCTUnwrap(Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 10)))
+        let rows = [0, 1, 21, 22].map { offset in
+            BuckMeTransaction(typeRaw: "expense", amountCents: 125, categoryId: "food",
+                              occurredAt: Calendar.current.date(byAdding: .day, value: offset, to: now)!)
+        }
+        XCTAssertEqual(BuckMeStoreStats(transactions: rows, remoteBaseCents: nil, now: now).monthExpenseCents, 125)
+        XCTAssertEqual(LedgerBook.monthRows(rows, containing: now, startDay: 1, now: now).count, 1)
+        XCTAssertEqual(MonthlyReportData.build(month: now, monthRows: rows, allTransactions: rows, categories: [],
+                                               config: SyncConfig(), now: now).expenseCents, 125)
+        for goal: Int64 in [10000, 50000, 2500000] {
+            let steps = BuckMeLedgerService.milestones(goalCents: goal).map(\.cents)
+            XCTAssertEqual(Set(steps).count, 4)
+            XCTAssertEqual(steps.last, goal)
+        }
+    }
+
+    @MainActor
     func testDraftProbeDoesNotChangeCredentialsLedgerOrCursor() async throws {
         let suite = "buckme.audit." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

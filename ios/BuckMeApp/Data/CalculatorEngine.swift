@@ -2,7 +2,6 @@ import Foundation
 
 struct CalculatorEngine {
     var expression = ""
-    private static let cap: Int64 = 99_999_999
 
     private static func isOperator(_ c: Character) -> Bool { c == "+" || c == "-" }
 
@@ -19,10 +18,7 @@ struct CalculatorEngine {
                 guard operand.distance(from: dot, to: operand.endIndex) <= 2 else { break }
             } else if operand == "0" {
                 operand = ""
-            } else if operand.count >= 6 {
-                operand = "999999.99"
-                break
-            }
+            } else if operand.count >= 15 { break } // One digit past the largest valid whole amount.
             operand.append(character)
         }
         expression.replaceSubrange(start..., with: operand)
@@ -65,7 +61,8 @@ struct CalculatorEngine {
             }
         }
         guard sawDigit, units <= (Int64.max - fraction) / 100 else { return nil }
-        return units * 100 + fraction
+        let cents = units * 100 + fraction
+        return cents <= LedgerAmount.maximum ? cents : nil
     }
 
     private var evaluated: Int64? {
@@ -77,15 +74,18 @@ struct CalculatorEngine {
         while !remaining.isEmpty {
             let end = remaining.firstIndex(where: Self.isOperator) ?? remaining.endIndex
             guard let cents = Self.cents(from: remaining[..<end]) else { return nil }
-            let term = min(cents, Self.cap)
-            let (sum, overflow) = total.addingReportingOverflow(subtract ? -term : term)
+            let (sum, overflow) = total.addingReportingOverflow(subtract ? -cents : cents)
             guard !overflow else { return nil }
             total = sum
             guard end < remaining.endIndex else { break }
             subtract = remaining[end] == "-"
             remaining = remaining[remaining.index(after: end)...]
         }
-        return min(Self.cap, max(-Self.cap, total))
+        return total.magnitude <= UInt64(LedgerAmount.maximum) ? total : nil
+    }
+
+    var isOutOfRange: Bool {
+        !expression.isEmpty && !Self.isOperator(expression.last!) && evaluated == nil
     }
 
     var currentCents: Int64 { evaluated ?? 0 }

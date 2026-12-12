@@ -46,6 +46,7 @@ struct LedgerView: View {
     @State private var showsReport = false
     @State private var deletions: [UndoDeletion] = []
     @State private var failedToSave = false
+    @State private var insufficientVault = false
 
     init(onBackfillDate: @escaping (Date) -> Void) { self.onBackfillDate = onBackfillDate }
 
@@ -214,6 +215,9 @@ struct LedgerView: View {
                 ))
             }
             .alert("这笔改动没存上", isPresented: $failedToSave) { Button("知道了") {} }
+            .alert("金库余额不足", isPresented: $insufficientVault) {
+                Button("知道了") {}
+            } message: { Text(LedgerError.insufficientVault.localizedDescription) }
         }
     }
 
@@ -448,7 +452,10 @@ struct LedgerView: View {
     }
 
     private func remove(_ row: BuckMeTransaction) {
-        let now = Date()
+        guard row.deletedAt == nil else { return }
+        guard LedgerBook.permitsVaultChange(balance: LedgerBook.vaultBalance(in: transactions), delta: -row.vaultContributionCents)
+        else { insufficientVault = true; return }
+        let now = max(Date(), row.updatedAt.addingTimeInterval(0.001))
         row.deletedAt = now
         row.updatedAt = now
         row.needsSync = true
@@ -467,9 +474,14 @@ struct LedgerView: View {
             return abs(stamp.timeIntervalSince(deletion.deletedAt)) < 0.001
         }
         guard !recent.isEmpty else { deletions.removeAll(); return }
+        let change = recent.reduce(Int64(0)) { sum, item in
+            sum + BuckMeTxType.vaultContribution(type: item.row.typeRaw, cents: item.row.amountCents, deleted: false)
+        }
+        guard LedgerBook.permitsVaultChange(balance: LedgerBook.vaultBalance(in: transactions), delta: change)
+        else { insufficientVault = true; return }
         for deletion in recent {
             deletion.row.deletedAt = nil
-            deletion.row.updatedAt = now
+            deletion.row.updatedAt = max(now, deletion.row.updatedAt.addingTimeInterval(0.001))
             deletion.row.needsSync = true
         }
         do {
@@ -761,12 +773,19 @@ private struct LedgerEditView: View {
     private func save() {
         guard let cents = LedgerAmount.cents(amount) else { return }
         guard row.deletedAt == nil else { errorMessage = "这笔账已经删除"; return }
+        let contribution = BuckMeTxType.vaultContribution(type: row.typeRaw, cents: cents, deleted: false)
+        if contribution != row.vaultContributionCents {
+            guard let rows = try? context.fetch(FetchDescriptor<BuckMeTransaction>()),
+                  LedgerBook.permitsVaultChange(balance: LedgerBook.vaultBalance(in: rows),
+                                                delta: contribution - row.vaultContributionCents)
+            else { errorMessage = LedgerError.insufficientVault.localizedDescription; return }
+        }
         let oldCategoryID = row.categoryId
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         row.amountCents = cents
         row.categoryId = categoryID
         row.note = trimmedNote
-        row.updatedAt = .now
+        row.updatedAt = max(Date(), row.updatedAt.addingTimeInterval(0.001))
         row.needsSync = true
         do {
             try LedgerBook.save(context)

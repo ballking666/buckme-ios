@@ -94,7 +94,7 @@ struct QuickLogExpenseIntent: AppIntent {
         var scaled = decimal * 100
         var rounded = Decimal()
         NSDecimalRound(&rounded, &scaled, 0, .plain)
-        guard rounded >= 1, rounded <= Decimal(Int64.max) else { return nil }
+        guard rounded >= 1, rounded <= Decimal(LedgerAmount.maximum) else { return nil }
         return NSDecimalNumber(decimal: rounded).int64Value
     }
 }
@@ -131,7 +131,7 @@ struct CheckBudgetPaceIntent: AppIntent {
         let cycle = BillingCycle.interval(containing: now, startDay: config.cycleStartDay)
         let start = cycle.start, end = cycle.end
         let descriptor = FetchDescriptor<BuckMeTransaction>(predicate: #Predicate {
-            $0.deletedAt == nil && $0.typeRaw == "expense" && $0.occurredAt >= start && $0.occurredAt < end
+            $0.deletedAt == nil && $0.typeRaw == "expense" && $0.occurredAt >= start && $0.occurredAt < end && $0.occurredAt <= now
         })
         let spent: Int64
         do {
@@ -141,6 +141,7 @@ struct CheckBudgetPaceIntent: AppIntent {
         let pace = BuckMeLedgerService.safeToSpend(monthExpenseCents: spent, budgetCents: config.monthlyBudgetCents,
                                                   now: now, cycleStartDay: config.cycleStartDay)
         let expense = CurrencyFormat.groupedYuan(spent)
+        guard config.monthlyBudgetCents > 0 else { return .result(dialog: "buckme · 未设预算，本周期已花 \(expense)。") }
         let daily = CurrencyFormat.groupedYuan(pace.dailySafeCents)
         return .result(dialog: "buckme · 本周期已花 \(expense)，剩 \(pace.daysRemaining) 天，今天安心可花 \(daily)（\(pace.pacingLabel)）。")
     }

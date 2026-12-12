@@ -49,7 +49,7 @@ struct MonthlyReportData {
     static func build(month: Date, monthRows suppliedRows: [BuckMeTransaction], allTransactions: [BuckMeTransaction],
                       categories: [BuckMeCategory], config: SyncConfig, now: Date = .now) -> MonthlyReportData {
         let interval = BillingCycle.interval(containing: month, startDay: config.cycleStartDay)
-        let monthRows = LedgerBook.monthRows(suppliedRows, containing: month, startDay: config.cycleStartDay)
+        let monthRows = LedgerBook.monthRows(suppliedRows, containing: month, startDay: config.cycleStartDay, now: now)
         let expense = LedgerBook.total(.expense, in: monthRows)
         let income = LedgerBook.total(.income, in: monthRows)
         let vaultIn = LedgerBook.total(.vaultIn, in: monthRows)

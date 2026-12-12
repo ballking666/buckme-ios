@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS buckme_categories (
   changed_ms INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS buckme_tx_changes ON buckme_transactions(changed_ms);
+CREATE INDEX IF NOT EXISTS buckme_tx_page ON buckme_transactions(changed_ms, id);
+DROP INDEX IF EXISTS buckme_tx_changes;
 CREATE INDEX IF NOT EXISTS buckme_live_vault ON buckme_transactions(type, amount_cents)
   WHERE deleted_at IS NULL AND type IN ('vault_in', 'vault_out');
 CREATE INDEX IF NOT EXISTS buckme_category_changes ON buckme_categories(changed_ms);

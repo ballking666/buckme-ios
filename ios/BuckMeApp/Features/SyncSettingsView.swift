@@ -6,6 +6,7 @@ extension SyncManager {
     var connectionTitle: String {
         if config.baseURLString.isEmpty { return "未配置" }
         if isSyncing { return "同步中" }
+        if ledgerReview != nil || budgetConflict != nil || config.remoteMacFundCents < 0 { return "待核对" }
         switch lastConnectionSucceeded {
         case true: return "已连通"
         case false: return "连接失败"
@@ -27,6 +28,7 @@ extension SyncManager {
 struct SyncSettingsView: View {
     @Environment(\.modelContext) private var context
     @ObservedObject private var sync = SyncManager.shared
+    @ObservedObject private var privacy = PrivacyManager.shared
     @State private var address = ""
     @State private var token = ""
     @State private var tested: SyncConnection?
@@ -34,11 +36,36 @@ struct SyncSettingsView: View {
     @State private var runAfterSave = false
     @State private var initialized = false
     @State private var uploadCount = 0
+    @State private var confirmMerge = false
     @State private var testing = false
     @State private var connectionMessage: String?
 
     var body: some View {
         Form {
+            if let review = sync.ledgerReview {
+                Section("账本待核对") {
+                    Text("保留了本机账本和上次同步进度。可先导出备份，或恢复原服务器后重试。")
+                    if review == "legacy" {
+                        Text("服务端不提供账本身份。请先核对服务器与数据，升级同步服务后再合并。")
+                    } else {
+                        LabeledContent("当前服务器账本", value: String(review.suffix(8)))
+                        if let saved = sync.config.ledgerId { LabeledContent("原账本", value: String(saved.suffix(8))) }
+                        Button("核对后合并全部本机记录…") { confirmMerge = true }
+                            .disabled(sync.isSyncing || draft.address != sync.config.baseURLString)
+                    }
+                }
+            }
+            if let conflict = sync.budgetConflict {
+                Section("选择预算") {
+                    Button("保留本机 \(privacy.mask(CurrencyFormat.yuan(sync.config.monthlyBudgetCents)))") {
+                        resolveBudget(useCloud: false)
+                    }
+                    Button("采用云端 \(privacy.mask(CurrencyFormat.yuan(conflict.cents)))") {
+                        resolveBudget(useCloud: true)
+                    }
+                }
+                .disabled(sync.isSyncing)
+            }
             Section {
                 TextField("服务器地址", text: Binding(get: { address }, set: { value in
                     let target = SyncConnection(address: value).address
@@ -85,6 +112,15 @@ struct SyncSettingsView: View {
         .scrollDismissesKeyboard(.interactively)
         .scrollContentBackground(.hidden).background(BuckMeTheme.canvas)
         .navigationTitle("云端与电脑同步").navigationBarTitleDisplayMode(.inline)
+        .alert("确认合并到当前服务器？", isPresented: $confirmMerge) {
+            Button("取消", role: .cancel) {}
+            Button("合并全部记录") {
+                sync.approveReconciliation()
+                Task { await LedgerBook.syncIfConfigured(in: context) }
+            }
+        } message: {
+            Text("将向 \(sync.config.baseURLString) 上传本机全部流水、删除标记、备注及分类。同一记录以较新版本为准。仅存于电脑的汇总仍需电脑重新发布。")
+        }
         .alert(draft.address.isEmpty ? "关闭同步？" : "启用此连接并允许上传？", isPresented: $confirming) {
             Button("取消", role: .cancel) {}
             Button(draft.address.isEmpty ? "关闭同步" : "确认启用") { saveConnection() }
@@ -108,6 +144,12 @@ struct SyncSettingsView: View {
     }
 
     private var draft: SyncConnection { SyncConnection(address: address, token: token) }
+
+    private func resolveBudget(useCloud: Bool) {
+        sync.resolveBudget(useCloud: useCloud)
+        LedgerBook.refreshSnapshot(in: context)
+        Task { await LedgerBook.syncIfConfigured(in: context) }
+    }
 
     private func testConnection() async {
         guard canConnect else { return }

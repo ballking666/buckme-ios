@@ -173,17 +173,47 @@ function syncState(row: Fields, versioned = false) {
     ...(versioned ? versionInfo(row) : {}) };
 }
 
-async function pull(db: D1Database, since: string | null, versioned: boolean) {
+async function pull(db: D1Database, query: URLSearchParams, versioned: boolean) {
+  const since = query.get("since");
   const after = since === null ? -1 : Date.parse(instant(since, "since"));
+  const limit = versioned && query.has("limit") ? integer(Number(query.get("limit")), "limit", 1) : 0;
+  if (limit > 1000) throw new InputError("单页最多 1000 条");
+  const probe = versioned && query.get("probe") === "1";
+  let upper: number | null = null;
+  let last = after;
+  let lastId = "";
+  const page = limit ? query.get("page") : null;
+  if (page !== null) {
+    try {
+      const value = object(JSON.parse(decodeURIComponent(page)));
+      upper = integer(value.upper, "upper", 0);
+      last = integer(value.last, "last", 0);
+      lastId = text(value.id, "id");
+      if (last > upper || last <= after || upper > 8_640_000_000_000_000) throw new Error();
+    } catch { throw new InputError("分页进度无效"); }
+  }
+  // A page never advances the initial high-water mark. Concurrent edits reappear after that cursor.
+  const skip = db.prepare("SELECT 1 WHERE 0");
+  const txQuery = db.prepare(`SELECT ${txColumns.join(", ")}, changed_ms FROM buckme_transactions
+    WHERE changed_ms > ? AND (changed_ms, id) > (?, ?) AND changed_ms <= coalesce(?, ${clockValue})
+    ORDER BY changed_ms, id LIMIT ?`).bind(after, last, lastId, upper, limit ? limit + 1 : -1);
   const [, txs, cats, state] = await db.batch<Fields>([
-    versioned ? db.prepare("SELECT 1") : advanceClock(db),
-    db.prepare(`SELECT ${txColumns.join(", ")} FROM buckme_transactions WHERE changed_ms > ? ORDER BY changed_ms, id`).bind(after),
-    db.prepare(`SELECT ${categoryColumns.join(", ")} FROM buckme_categories WHERE changed_ms > ? ORDER BY sort_order, id`).bind(after),
+    versioned ? skip : advanceClock(db),
+    probe ? skip : txQuery,
+    probe || page !== null ? skip : db.prepare(`SELECT ${categoryColumns.join(", ")} FROM buckme_categories
+      WHERE changed_ms > ? ORDER BY sort_order, id`).bind(after),
     db.prepare(readState),
   ]);
+  const head = state.results[0];
+  const high = upper ?? Number(head.cursor_ms);
+  const more = limit && txs.results.length > limit;
+  if (more) txs.results.pop();
+  const tail = txs.results.at(-1);
   return {
-    ...syncState(state.results[0], versioned),
-    transactions: txs.results,
+    ...syncState(head, versioned),
+    server_time: new Date(high).toISOString(),
+    ...(more && tail ? { next_page: encodeURIComponent(JSON.stringify({ upper: high, last: tail.changed_ms, id: tail.id })) } : {}),
+    transactions: txs.results.map(({ changed_ms: _, ...row }) => row),
     categories: cats.results.map((row) => ({ ...row, is_archived: Boolean(row.is_archived) })),
   };
 }
@@ -350,11 +380,13 @@ function quickLogResponse(row: Fields) {
   const { category_name, ...tx } = row;
   if (tx.deleted_at !== null) return json({ ok: false, error: "这笔记录已经删除" }, 409);
   const digits = String(tx.amount_cents).padStart(3, "0");
-  const sign = tx.type === "expense" || tx.type === "vault_out" ? "-" : "+";
+  const sign = tx.type === "expense" || tx.type === "vault_in" ? "-" : "+";
+  const transfer = tx.type === "vault_in" || tx.type === "vault_out";
+  const label = tx.type === "vault_in" ? "金库存入" : tx.type === "vault_out" ? "金库取出" : category_name;
   return json({
     ok: true,
     transaction: tx,
-    banner_text: `buckme · 已记 ${sign}¥${digits.slice(0, -2)}.${digits.slice(-2)}（${category_name}）`,
+    banner_text: `buckme · 已记 ${transfer ? "活期 " : ""}${sign}¥${digits.slice(0, -2)}.${digits.slice(-2)}（${label}）`,
   });
 }
 
@@ -407,7 +439,7 @@ export default {
           ...(versioned ? { ...versionInfo(head), monthly_budget_cents: head.monthly_budget_cents,
             cursor: new Date(Number(head.cursor_ms)).toISOString() } : {}) });
       }
-      if (url.pathname === "/api/buckme/sync/pull") return json(await pull(env.DB, url.searchParams.get("since"), versioned));
+      if (url.pathname === "/api/buckme/sync/pull") return json(await pull(env.DB, url.searchParams, versioned));
       const body = object(await request.json().catch(() => { throw new InputError("请求正文需要有效的 JSON"); }));
       if (url.pathname === "/api/vessel/sync/push") return json(await vesselPush(env.DB, body));
       if (url.pathname === "/api/buckme/sync/push") return json(await push(env.DB, body, versioned, request.headers));

@@ -123,7 +123,7 @@ struct QuickLogView: View {
                 NavigationStack {
                     DatePicker("记账日期", selection: Binding(get: { date }, set: {
                         customDate = Calendar.current.isDateInToday($0) ? nil : $0
-                    }), displayedComponents: .date)
+                    }), in: ...Date.now, displayedComponents: .date)
                         .datePickerStyle(.graphical)
                         .padding(.horizontal)
                         .navigationTitle("这笔算哪天")
@@ -137,6 +137,7 @@ struct QuickLogView: View {
         }
         .onChange(of: quickLogPresetDate, initial: true) { _, day in
             guard let day else { return }
+            guard day <= .now else { quickLogPresetDate = nil; notice = Notice(text: "未来日期不能记为实付"); return }
             customDate = day
             quickLogPresetDate = nil
             let title = day.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
@@ -206,7 +207,7 @@ struct QuickLogView: View {
                     }
                     .padding(3).background(.black.opacity(0.20), in: Capsule())
                     Spacer(minLength: 0)
-                    if engine.currentCents >= 100_000 {
+                    if type == .expense && engine.currentCents >= 100_000 && !privacy.hideAmounts {
                         HStack(spacing: 2) {
                             Image(systemName: "flame.fill")
                                 .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
@@ -227,16 +228,16 @@ struct QuickLogView: View {
                 }
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 1) {
-                        if hasOperator {
+                        if hasOperator && !privacy.hideAmounts {
                             Text(engine.expression.replacingOccurrences(of: "+", with: " + ")
                                 .replacingOccurrences(of: "-", with: " − "))
                                 .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.85))
                                 .lineLimit(1).minimumScaleFactor(0.65)
                         }
-                        Text(displayAmount)
+                        Text(engine.isOutOfRange ? "金额超限" : privacy.mask(displayAmount))
                             .font(.system(size: 46, weight: .heavy, design: .rounded).monospacedDigit())
                             .lineLimit(1).minimumScaleFactor(0.48)
-                            .accessibilityLabel("金额").accessibilityValue(CurrencyFormat.groupedYuan(engine.currentCents))
+                            .accessibilityLabel("金额").accessibilityValue(engine.isOutOfRange ? "金额超限" : privacy.mask(CurrencyFormat.groupedYuan(engine.currentCents)))
                     }
                     Spacer(minLength: 2)
                     BuckMeMascotView(mood: risk.mood, size: 56).accessibilityHidden(true)
@@ -246,8 +247,10 @@ struct QuickLogView: View {
                         Text("本月 \(privacy.mask(CurrencyFormat.shortYuan(projected))) / \(privacy.mask(CurrencyFormat.shortYuan(budget)))")
                             .font(.caption.weight(.semibold).monospacedDigit())
                             .accessibilityLabel("本月预计支出 \(privacy.mask(CurrencyFormat.groupedYuan(projected)))，预算 \(privacy.mask(CurrencyFormat.groupedYuan(budget)))")
-                        BuckMeHeroMeter(value: Double(projected) / Double(max(1, budget)),
-                                        color: risk.mood == .hopeful ? .white : Color(hex: "#FFE2A1"))
+                        if budget > 0 && !privacy.hideAmounts {
+                            BuckMeHeroMeter(value: Double(projected) / Double(budget),
+                                            color: risk.mood == .hopeful ? .white : Color(hex: "#FFE2A1"))
+                        }
                         HStack(spacing: 6) {
                             if budget > 0 {
                                 let safeText = pace.remainingBudgetCents >= 0
@@ -361,7 +364,7 @@ struct QuickLogView: View {
                                     Image(systemName: template.icon)
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(color)
-                                    Text(template.note.isEmpty ? template.categoryName : template.note)
+                                    Text(privacy.hideAmounts || template.note.isEmpty ? template.categoryName : template.note)
                                         .font(.caption.weight(.medium))
                                         .foregroundStyle(BuckMeTheme.ink)
                                         .lineLimit(1)
@@ -414,7 +417,10 @@ struct QuickLogView: View {
     private var noteAndDate: some View {
         HStack(spacing: 8) {
             Image(systemName: "pencil.line").foregroundStyle(BuckMeTheme.muted)
-            TextField("备注（选填）", text: $note, prompt: Text("备注（选填）").foregroundColor(BuckMeTheme.muted))
+            Group {
+                if privacy.hideAmounts { SecureField("备注（已隐藏）", text: $note) }
+                else { TextField("备注（选填）", text: $note, prompt: Text("备注（选填）").foregroundColor(BuckMeTheme.muted)) }
+            }
                 .foregroundStyle(BuckMeTheme.ink)
                 .focused($editingNote).submitLabel(.done)
                 .onSubmit { editingNote = false }
@@ -499,7 +505,8 @@ struct QuickLogView: View {
         guard let category = selection, engine.currentCents > 0 else { return }
         let amount = engine.currentCents
         let budget = sync.config.monthlyBudgetCents
-        let crossedBudget = type == .expense && spent <= budget && projectedSpend > budget
+        guard customDate.map({ $0 <= .now }) ?? true else { notice = Notice(text: "未来日期不能记为实付"); return }
+        let crossedBudget = budget > 0 && type == .expense && spent <= budget && projectedSpend > budget
         do {
             try LedgerBook.record(type, cents: amount, categoryID: category.id,
                                   note: note.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -511,7 +518,7 @@ struct QuickLogView: View {
         HapticChoreographer.shared.play(crossedBudget ? .budgetWall : (type == .income ? .incomeConfirm : .expenseConfirm))
         let signed = CurrencyFormat.groupedYuan(type == .income ? amount : -amount, signed: true)
         withAnimation(.easeOut(duration: 0.18)) {
-            notice = Notice(text: crossedBudget ? "已记 \(signed) · 本月已爆仓" : "已记 \(signed) · \(category.name)")
+            notice = Notice(text: privacy.hideAmounts ? "已记一笔" : crossedBudget ? "已记 \(signed) · 本月已爆仓" : "已记 \(signed) · \(category.name)")
             engine.clear()
             note = ""
             customDate = nil

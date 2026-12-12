@@ -35,7 +35,7 @@ struct BuckMeStoreStats {
     init(transactions: [BuckMeTransaction], remoteBaseCents: Int64?, now: Date = .now, cycleStartDay: Int = 1) {
         let calendar = Calendar.current
         let cycle = BillingCycle.interval(containing: now, startDay: cycleStartDay, calendar: calendar)
-        for row in transactions where row.typeRaw == "expense" && row.deletedAt == nil {
+        for row in transactions where row.typeRaw == "expense" && row.deletedAt == nil && row.occurredAt <= now {
             if BillingCycle.contains(row.occurredAt, in: cycle) {
                 monthExpenseCents += row.amountCents
                 if calendar.isDate(row.occurredAt, inSameDayAs: now) { todayExpenseCents += row.amountCents }
@@ -177,7 +177,8 @@ extension BuckMeLedgerService {
 
     static func riskProfile(monthExpenseCents: Int64, budgetCents: Int64)
         -> (title: String, mood: BuckMeMood, isOverBudget: Bool) {
-        let budget = max(0, budgetCents)
+        guard budgetCents > 0 else { return ("未设预算", .hopeful, false) }
+        let budget = budgetCents
         if monthExpenseCents > budget { return ("本月已爆仓", .shocked, true) }
         // ceil(4 * budget / 5), including budgets that don't divide into five whole cents.
         if budget > 0 && monthExpenseCents >= budget - budget / 5 {
@@ -198,6 +199,7 @@ extension BuckMeLedgerService {
         }
         let stepUnit: Int64
         switch target {
+        case ..<40_000: stepUnit = 1_000
         case ..<100_000: stepUnit = 10_000      // ¥100 increments
         case ..<500_000: stepUnit = 50_000      // ¥500 increments
         case ..<2_000_000: stepUnit = 100_000   // ¥1K increments
@@ -212,12 +214,13 @@ extension BuckMeLedgerService {
         var rawSteps = [nice(0.10), nice(0.30), nice(0.60), target]
         for i in 1..<rawSteps.count {
             if rawSteps[i] <= rawSteps[i - 1] {
-                rawSteps[i] = min(target, rawSteps[i - 1] + max(10_000, stepUnit))
+                rawSteps[i] = min(target, rawSteps[i - 1] + stepUnit)
             }
         }
         rawSteps[rawSteps.count - 1] = target
         var seen = Set<Int64>()
-        let unique = rawSteps.filter { seen.insert($0).inserted }
+        var unique = rawSteps.filter { seen.insert($0).inserted }
+        if unique.count != 4 { unique = [target / 10, target / 10 * 3, target / 10 * 6, target] }
         return unique.map { (compactLabel($0), $0) }
     }
 
