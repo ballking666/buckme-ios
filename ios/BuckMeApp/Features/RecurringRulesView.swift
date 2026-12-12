@@ -159,7 +159,7 @@ private struct RecurringRuleEditor: View {
                     .onChange(of: draft.typeRaw) { _, _ in draft.categoryId = choices.first?.id ?? "" }
                     TextField("名称", text: $draft.title)
                     LabeledContent("金额（元）") {
-                        TextField("0.00", text: $amount).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                        PrivateLedgerField("固定账金额", text: $amount).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
                     }
                     Picker("分类", selection: $draft.categoryId) {
                         ForEach(choices, id: \.id) { Text($0.name).tag($0.id) }

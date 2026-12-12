@@ -333,7 +333,7 @@ private struct VaultGoalSheet: View {
                 }
                 Section {
                     LabeledContent("目标金额（元）") {
-                        TextField("25000", text: $targetYuan)
+                        PrivateLedgerField("目标金额", text: $targetYuan)
                             .keyboardType(.decimalPad)
                             .multilineTextAlignment(.trailing)
                     }

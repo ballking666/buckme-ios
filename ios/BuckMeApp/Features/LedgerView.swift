@@ -30,12 +30,30 @@ private enum LedgerSortOrder: String, CaseIterable {
 @MainActor
 struct LedgerView: View {
     let onBackfillDate: (Date) -> Void
+    @ObservedObject private var sync = SyncManager.shared
+    @State private var month = Date()
+
+    init(onBackfillDate: @escaping (Date) -> Void) { self.onBackfillDate = onBackfillDate }
+
+    var body: some View {
+        let interval = BillingCycle.interval(containing: month, startDay: sync.config.cycleStartDay)
+        LedgerPeriodView(month: $month, interval: interval, onBackfillDate: onBackfillDate)
+    }
+}
+
+@MainActor
+private struct LedgerPeriodView: View {
+    @Binding var month: Date
+    let interval: DateInterval
+    let onBackfillDate: (Date) -> Void
     @Environment(\.modelContext) private var context
-    @Query(sort: \BuckMeTransaction.occurredAt, order: .reverse) private var transactions: [BuckMeTransaction]
+    @Query private var transactions: [BuckMeTransaction]
+    @Query(filter: #Predicate<BuckMeTransaction> {
+        $0.typeRaw == "vault_in" || $0.typeRaw == "vault_out" || $0.syncedVaultContributionCents != 0
+    }) private var vaultRows: [BuckMeTransaction]
     @Query(sort: \BuckMeCategory.sortOrder) private var categories: [BuckMeCategory]
     @ObservedObject private var sync = SyncManager.shared
     @ObservedObject private var privacy = PrivacyManager.shared
-    @State private var month = Date()
     @State private var search = ""
     @State private var chartMode = LedgerChartMode.breakdown
     @State private var selectedDay: Date?
@@ -48,7 +66,18 @@ struct LedgerView: View {
     @State private var failedToSave = false
     @State private var insufficientVault = false
 
-    init(onBackfillDate: @escaping (Date) -> Void) { self.onBackfillDate = onBackfillDate }
+    init(month: Binding<Date>, interval: DateInterval, onBackfillDate: @escaping (Date) -> Void) {
+        _month = month
+        self.interval = interval
+        self.onBackfillDate = onBackfillDate
+        let start = interval.start, end = interval.end
+        let maximum = LedgerAmount.maximum, now = Date()
+        let filter = #Predicate<BuckMeTransaction> {
+            ($0.deletedAt == nil && (($0.occurredAt >= start && $0.occurredAt < end) || $0.occurredAt > now))
+                || $0.amountCents < 1 || $0.amountCents > maximum
+        }
+        _transactions = Query(filter: filter, sort: \BuckMeTransaction.occurredAt, order: .reverse)
+    }
 
     private struct UndoDeletion: Identifiable {
         let id = UUID()
@@ -59,10 +88,6 @@ struct LedgerView: View {
     private struct DayGroup: Identifiable {
         let id: Date
         let rows: [BuckMeTransaction]
-    }
-
-    private var interval: DateInterval {
-        BillingCycle.interval(containing: month, startDay: sync.config.cycleStartDay)
     }
 
     private func filteredRows(in rows: [BuckMeTransaction], categories: [String: BuckMeCategory]) -> [BuckMeTransaction] {
@@ -79,7 +104,7 @@ struct LedgerView: View {
             case .tutoring:
                 if row.sourceRaw != "vessel_tutoring" && row.categoryId != "tutoring_income" { return false }
             }
-            return query.isEmpty || row.note.localizedCaseInsensitiveContains(query)
+            return query.isEmpty || row.id == query || (!privacy.hideAmounts && row.note.localizedCaseInsensitiveContains(query))
                 || categoryName(for: row, category: categories[row.categoryId]).localizedCaseInsensitiveContains(query)
         }
     }
@@ -111,6 +136,7 @@ struct LedgerView: View {
         return NavigationStack {
             List {
                 Group {
+                    reviewRows
                     statement(rows).padding(.top, 4).padding(.bottom, 12)
                     LedgerChart(rows: chartMode == .trend ? matches : rows, slices: slices, interval: interval, filterID: $filterID,
                                 mode: $chartMode, selectedDay: $selectedDay, onBackfillDate: onBackfillDate, privacy: privacy)
@@ -176,7 +202,7 @@ struct LedgerView: View {
             }
             .sheet(isPresented: $showsReport) {
                 MonthlyReportSheet(data: MonthlyReportData.build(
-                    month: month, monthRows: rows, allTransactions: transactions,
+                    month: month, monthRows: rows, allTransactions: vaultRows,
                     categories: categories, config: sync.config
                 ))
             }
@@ -184,6 +210,29 @@ struct LedgerView: View {
             .alert("金库余额不足", isPresented: $insufficientVault) {
                 Button("知道了") {}
             } message: { Text(LedgerError.insufficientVault.localizedDescription) }
+        }
+    }
+
+    @ViewBuilder
+    private var reviewRows: some View {
+        let now = Date()
+        let rows = transactions.filter { ($0.deletedAt == nil && $0.occurredAt > now) || !$0.hasValidAmount }
+        if !rows.isEmpty {
+            DisclosureGroup("待核对 · \(rows.count) 笔") {
+                ForEach(rows, id: \.id) { row in
+                    Button { editing = row } label: {
+                        HStack {
+                            Text(row.hasValidAmount ? "未来日期" : (row.deletedAt == nil ? "金额无效" : "已删除 · 金额无效"))
+                            Spacer()
+                            Text(row.occurredAt.formatted(date: .numeric, time: .omitted))
+                            Image(systemName: "chevron.right")
+                        }.frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .font(.subheadline).foregroundStyle(BuckMeTheme.danger)
+            .padding(.bottom, 8)
         }
     }
 
@@ -445,7 +494,7 @@ struct LedgerView: View {
                             .foregroundStyle(BuckMeTheme.muted)
                     }
                 }
-                if !row.note.isEmpty { Text(row.note).font(.caption).foregroundStyle(BuckMeTheme.muted).lineLimit(1) }
+                if !privacy.hideAmounts && !row.note.isEmpty { Text(row.note).font(.caption).foregroundStyle(BuckMeTheme.muted).lineLimit(1) }
                 HStack(spacing: 3) {
                     if row.amountCents >= 100_000 { LedgerBadge("大出血") }
                     if row.typeRaw == BuckMeTxType.vaultIn.rawValue { LedgerBadge("已锁金库") }
@@ -471,7 +520,7 @@ struct LedgerView: View {
 
     private func remove(_ row: BuckMeTransaction) {
         guard row.deletedAt == nil else { return }
-        guard LedgerBook.permitsVaultChange(balance: LedgerBook.vaultBalance(in: transactions), delta: -row.vaultContributionCents)
+        guard LedgerBook.permitsVaultChange(balance: LedgerBook.vaultBalance(in: vaultRows), delta: -row.vaultContributionCents)
         else { insufficientVault = true; return }
         let now = max(Date(), row.updatedAt.addingTimeInterval(0.001))
         row.deletedAt = now
@@ -495,7 +544,7 @@ struct LedgerView: View {
         let change = recent.reduce(Int64(0)) { sum, item in
             sum + BuckMeTxType.vaultContribution(type: item.row.typeRaw, cents: item.row.amountCents, deleted: false)
         }
-        guard LedgerBook.permitsVaultChange(balance: LedgerBook.vaultBalance(in: transactions), delta: change)
+        guard LedgerBook.permitsVaultChange(balance: LedgerBook.vaultBalance(in: vaultRows), delta: change)
         else { insufficientVault = true; return }
         for deletion in recent {
             deletion.row.deletedAt = nil
@@ -570,16 +619,21 @@ private struct LedgerChart: View {
                 Text("日历").tag(LedgerChartMode.calendar)
             }
             .pickerStyle(.segmented)
+            Text(mode == .trend ? "仅显示筛选结果中的支出" : "按完整账期显示，不受列表筛选影响")
+                .font(.caption).foregroundStyle(BuckMeTheme.muted)
             if mode == .calendar {
                 calendarGrid(dailyTotals())
             } else if let focus = slices.first(where: { $0.id == filterID }) ?? slices.first {
-                if mode == .trend { trend }
+                if privacy.hideAmounts { Label("图表金额已隐藏", systemImage: "eye.slash").font(.caption) }
+                else if mode == .trend && !rows.contains(where: { $0.typeRaw == "expense" }) {
+                    Text("筛选结果中没有支出").font(.subheadline).foregroundStyle(BuckMeTheme.muted)
+                } else if mode == .trend { trend }
                 else { donut(focus: focus, total: total) }
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         filterButton("全部", id: nil, color: BuckMeTheme.purple)
                         ForEach(slices) { slice in
-                            filterButton("\(slice.name) \(slice.share(of: total))", id: slice.id, color: slice.color)
+                            filterButton(privacy.hideAmounts ? slice.name : "\(slice.name) \(slice.share(of: total))", id: slice.id, color: slice.color)
                         }
                     }
                     .padding(.vertical, 2)
@@ -737,45 +791,70 @@ private struct LedgerEditView: View {
     @State private var categoryID: String
     @State private var note: String
     @State private var errorMessage: String?
-    @ObservedObject private var privacy = PrivacyManager.shared
-    @FocusState private var editingAmount: Bool
+    @State private var original: TransactionDTO
+    @State private var direction: String
+    @State private var occurredAt: Date
+    @State private var confirmedDate: Bool
+    @State private var remember = false
 
     init(row: BuckMeTransaction, categories: [BuckMeCategory]) {
         self.row = row
         self.categories = categories
+        _original = State(initialValue: TransactionDTO(row))
+        _direction = State(initialValue: row.typeRaw)
+        _occurredAt = State(initialValue: min(row.occurredAt, Date()))
+        _confirmedDate = State(initialValue: row.occurredAt <= Date())
         _amount = State(initialValue: LedgerAmount.editableYuan(row.amountCents))
         _categoryID = State(initialValue: row.categoryId)
         _note = State(initialValue: row.note)
     }
 
+    private var kind: String { direction.hasPrefix("vault_") ? "vault" : direction }
+    private var choices: [BuckMeCategory] {
+        categories.filter { $0.kindRaw == kind && (!$0.isArchived || $0.id == original.categoryId) }
+    }
+
+    @ViewBuilder
+    private var details: some View {
+        if original.deletedAt != nil {
+            Text("只更正已删除记录的金额，仍会保留删除标记。").font(.footnote)
+        } else {
+            if original.allowsDirectionChange {
+                Picker("收支类型", selection: $direction) {
+                    Text("支出").tag("expense")
+                    Text("收入").tag("income")
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: direction) { _, _ in
+                    categoryID = direction == original.type ? original.categoryId : ""
+                    remember = false
+                }
+            }
+            DatePicker("交易时间", selection: $occurredAt, in: ...Date())
+                .onChange(of: occurredAt) { _, _ in confirmedDate = true }
+            if !confirmedDate {
+                Button("原日期在未来，确认改为上方时间") { confirmedDate = true }
+            }
+            Picker("分类", selection: $categoryID) {
+                if !choices.contains(where: { $0.id == categoryID }) { Text("请选择分类").tag(categoryID) }
+                ForEach(choices, id: \.id) { Text($0.name).tag($0.id) }
+            }
+            PrivateLedgerField("备注（选填）", text: $note)
+            if original.categoryId != categoryID, !note.isEmpty, kind != "vault" {
+                Toggle("记住该商户的分类", isOn: $remember)
+            }
+        }
+    }
+
     var body: some View {
-        let kind = row.typeRaw.hasPrefix("vault_") ? "vault" : row.typeRaw
-        let choices = categories.filter { $0.kindRaw == kind && (!$0.isArchived || $0.id == row.categoryId) }
         NavigationStack {
             Form {
                 Section {
                     LabeledContent("金额（元）") {
-                        TextField("金额", text: $amount).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
-                            .focused($editingAmount)
-                            .opacity(privacy.hideAmounts && !editingAmount ? 0 : 1)
-                            .accessibilityHidden(privacy.hideAmounts && !editingAmount)
-                            .overlay(alignment: .trailing) {
-                                if privacy.hideAmounts && !editingAmount {
-                                    Button(privacy.mask(amount)) { editingAmount = true }
-                                        .buttonStyle(.plain).accessibilityLabel("编辑金额")
-                                }
-                            }
+                        PrivateLedgerField("金额", text: $amount).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
                     }
-                    Picker("分类", selection: $categoryID) {
-                        if !choices.contains(where: { $0.id == categoryID }) { Text("原分类").tag(categoryID) }
-                        ForEach(choices, id: \.id) { Text($0.name).tag($0.id) }
-                    }
-                    TextField("备注（选填）", text: $note, axis: .vertical)
+                    details
                     if let errorMessage { Text(errorMessage).foregroundStyle(BuckMeTheme.danger) }
-                } footer: {
-                    if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (kind == "expense" || kind == "income") {
-                        Text("修改分类后，同商户下次截屏记账会自动归入这个分类。")
-                    }
                 }
             }
             .navigationTitle("编辑账单").navigationBarTitleDisplayMode(.inline)
@@ -791,8 +870,12 @@ private struct LedgerEditView: View {
 
     private func save() {
         guard let cents = LedgerAmount.cents(amount) else { return }
-        guard row.deletedAt == nil else { errorMessage = "这笔账已经删除"; return }
-        let contribution = BuckMeTxType.vaultContribution(type: row.typeRaw, cents: cents, deleted: false)
+        guard TransactionDTO(row) == original else { errorMessage = "记录已变更，请关闭后重新核对。"; return }
+        if original.deletedAt == nil {
+            guard confirmedDate, occurredAt <= .now else { errorMessage = "请核对实际交易时间。"; return }
+            guard choices.contains(where: { $0.id == categoryID }) else { errorMessage = "请选择对应的分类。"; return }
+        }
+        let contribution = BuckMeTxType.vaultContribution(type: direction, cents: cents, deleted: original.deletedAt != nil)
         if contribution != row.vaultContributionCents {
             guard let rows = try? context.fetch(FetchDescriptor<BuckMeTransaction>()),
                   LedgerBook.permitsVaultChange(balance: LedgerBook.vaultBalance(in: rows),
@@ -802,13 +885,17 @@ private struct LedgerEditView: View {
         let oldCategoryID = row.categoryId
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         row.amountCents = cents
-        row.categoryId = categoryID
-        row.note = trimmedNote
+        if original.deletedAt == nil {
+            row.typeRaw = direction
+            row.occurredAt = occurredAt
+            row.categoryId = categoryID
+            row.note = trimmedNote
+        }
         row.updatedAt = max(Date(), row.updatedAt.addingTimeInterval(0.001))
         row.needsSync = true
         do {
             try LedgerBook.save(context)
-            if categoryID != oldCategoryID, !trimmedNote.isEmpty, let type = BuckMeTxType(rawValue: row.typeRaw),
+            if remember, categoryID != oldCategoryID, !trimmedNote.isEmpty, let type = BuckMeTxType(rawValue: row.typeRaw),
                type == .expense || type == .income {
                 MerchantCategoryMemory.learn(merchantOrNote: trimmedNote, categoryId: categoryID, type: type)
             }

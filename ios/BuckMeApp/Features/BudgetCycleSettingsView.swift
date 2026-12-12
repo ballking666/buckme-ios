@@ -2,6 +2,36 @@ import SwiftData
 import SwiftUI
 
 @MainActor
+struct PrivateLedgerField: View {
+    let title: String
+    @Binding var text: String
+    @Environment(\.scenePhase) private var phase
+    @ObservedObject private var privacy = PrivacyManager.shared
+    @FocusState private var editing: Bool
+
+    init(_ title: String, text: Binding<String>) {
+        self.title = title
+        _text = text
+    }
+
+    var body: some View {
+        let concealed = privacy.hideAmounts && !editing && !text.isEmpty
+        TextField(title, text: $text)
+            .focused($editing)
+            .opacity(concealed ? 0 : 1)
+            .accessibilityHidden(concealed)
+            .overlay(alignment: .trailing) {
+                if concealed {
+                    Button(privacy.mask(text)) { editing = true }
+                        .buttonStyle(.plain).accessibilityLabel("编辑\(title)")
+                        .frame(minHeight: 44)
+                }
+            }
+            .onChange(of: phase) { _, value in if value != .active { editing = false } }
+    }
+}
+
+@MainActor
 struct BudgetCycleSettingsView: View {
     @Environment(\.modelContext) private var context
     @ObservedObject private var sync = SyncManager.shared
@@ -11,7 +41,7 @@ struct BudgetCycleSettingsView: View {
         Form {
             Section("每月预算") {
                 LabeledContent("预算（元）") {
-                    TextField("3000.00", text: $budget).keyboardType(.decimalPad)
+                    PrivateLedgerField("每月预算金额", text: $budget).keyboardType(.decimalPad)
                         .multilineTextAlignment(.trailing).accessibilityLabel("每月预算金额")
                 }
                 Button("保存预算") {
