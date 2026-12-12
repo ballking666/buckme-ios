@@ -126,7 +126,15 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
     @Published var soundLevel: SoundLevel {
         didSet {
             UserDefaults.standard.set(soundLevel.rawValue, forKey: "buckme.soundLevel")
-            if soundLevel == .off { stopAllAudio() }
+            if soundLevel == .off {
+                stopAllAudio()
+                audioVoices.removeAll()
+                voiceCursor.removeAll()
+                sessionReady = false
+            } else if oldValue == .off {
+                configureAudioSession()
+                loadAudioBank()
+            }
         }
     }
     @Published var respectSilentMode: Bool {
@@ -155,7 +163,7 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
         let prefs = UserDefaults.standard
         hapticLevel = prefs.string(forKey: "buckme.hapticLevel").flatMap(HapticLevel.init(rawValue:)) ?? .full
         soundLevel = prefs.string(forKey: "buckme.soundLevel").flatMap(SoundLevel.init(rawValue:)) ?? .normal
-        respectSilentMode = prefs.bool(forKey: "buckme.respectSilentMode")
+        respectSilentMode = (prefs.object(forKey: "buckme.respectSilentMode") as? Bool) ?? true
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -172,12 +180,15 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
     }
 
     func prepare() {
-        configureAudioSession()
-        loadAudioBank()
-        prepareHaptics()
+        if soundLevel != .off {
+            configureAudioSession()
+            loadAudioBank()
+        }
+        if hapticLevel != .off { prepareHaptics() }
     }
 
     private func configureAudioSession() {
+        guard soundLevel != .off else { return }
         let session = AVAudioSession.sharedInstance()
         let category: AVAudioSession.Category = respectSilentMode ? .ambient : .playback
         do {
@@ -284,6 +295,7 @@ enum BuckMeCue: String, CaseIterable, Identifiable {
     private func playSound(_ cue: BuckMeCue) -> AVAudioPlayer? {
         guard soundLevel != .off else { return nil }
         if !sessionReady { configureAudioSession() }
+        guard sessionReady else { return nil }
         if audioVoices[cue] == nil { loadAudioBank() }
         guard let bank = audioVoices[cue], !bank.isEmpty else { return nil }
         let idx = (voiceCursor[cue] ?? 0) % bank.count

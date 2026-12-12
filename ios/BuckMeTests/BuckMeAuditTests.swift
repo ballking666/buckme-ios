@@ -5,6 +5,33 @@ import XCTest
 
 final class BuckMeAuditTests: XCTestCase {
     @MainActor
+    func testPrivatePosterPNGIsIndependentOfAmountsNotesAndGoals() throws {
+        let now = try XCTUnwrap(SyncWire.date("2026-12-28T12:00:00Z"))
+        let row = BuckMeTransaction(typeRaw: "expense", amountCents: 125, categoryId: "food", note: "示例甲", occurredAt: now)
+        func report(_ cents: Int64, _ note: String) -> MonthlyReportData {
+            row.amountCents = cents
+            row.note = note
+            let config = SyncConfig(monthlyBudgetCents: cents, vaultGoalName: note, cycleStartDay: 15)
+            return MonthlyReportData.build(month: now, monthRows: [row], allTransactions: [row], categories: [], config: config, now: now)
+        }
+        let first = report(125, "示例甲")
+        let second = report(999999, "示例乙")
+        func png(_ report: MonthlyReportData, details: Bool) throws -> Data {
+            try XCTUnwrap(MonthlyReportSheet.image(data: report, dark: true, includeDetails: details)?.pngData())
+        }
+        XCTAssertEqual(try png(first, details: false), try png(second, details: false))
+        XCTAssertNotEqual(try png(first, details: true), try png(second, details: true))
+        let later = try XCTUnwrap(SyncWire.date("2027-02-01T12:00:00Z"))
+        let archived = MonthlyReportData.build(month: now, monthRows: [row], allTransactions: [row],
+                                              categories: [], config: SyncConfig(cycleStartDay: 15), now: later)
+        XCTAssertTrue(archived.periodLabel.contains("2026"))
+        XCTAssertFalse(archived.isCurrent)
+        XCTAssertEqual(archived.budgetCents, 0)
+        XCTAssertEqual(archived.vaultGoalName, "")
+        XCTAssertEqual(archived.statusLabel, "历史账单")
+    }
+
+    @MainActor
     func testScanRetryFailureMemoryAndBatchUndo() throws {
         let store = try ModelContainer(for: BuckMeTransaction.self, BuckMeCategory.self,
                                        configurations: ModelConfiguration(isStoredInMemoryOnly: true))

@@ -235,9 +235,10 @@ struct LedgerView: View {
     private func statement(_ rows: [BuckMeTransaction]) -> some View {
         let expense = LedgerBook.total(.expense, in: rows)
         let income = LedgerBook.total(.income, in: rows)
-        let budget = sync.config.monthlyBudgetCents
+        let isCurrent = BillingCycle.contains(.now, in: interval)
+        let budget = isCurrent ? sync.config.monthlyBudgetCents : 0
         let risk = BuckMeLedgerService.riskProfile(monthExpenseCents: expense, budgetCents: budget)
-        let statusText = risk.isOverBudget ? "彻底爆仓" : (risk.mood == .glum ? "濒临红线" : "财务稳健")
+        let statusText = isCurrent ? risk.title : "历史账单"
         return BuckMeHeroCard {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 4) {
@@ -827,7 +828,7 @@ private struct LedgerCSVTransfer: Transferable {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let url = folder.appendingPathComponent(item.filename)
             let text = await item.csv()
-            try Data(text.utf8).write(to: url, options: .atomic)
+            try Data(text.utf8).write(to: url, options: [.atomic, .completeFileProtection])
             return SentTransferredFile(url)
         }
     }

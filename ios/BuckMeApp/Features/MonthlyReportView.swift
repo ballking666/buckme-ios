@@ -22,6 +22,8 @@ struct MonthlyReportData {
     }
 
     let monthTitle: String
+    let periodLabel: String
+    let isCurrent: Bool
     let expenseCents: Int64
     let incomeCents: Int64
     let vaultInCents: Int64
@@ -53,9 +55,10 @@ struct MonthlyReportData {
         let expense = LedgerBook.total(.expense, in: monthRows)
         let income = LedgerBook.total(.income, in: monthRows)
         let vaultIn = LedgerBook.total(.vaultIn, in: monthRows)
-        let budget = config.monthlyBudgetCents
+        let isCurrent = BillingCycle.contains(now, in: interval)
+        let budget = isCurrent ? config.monthlyBudgetCents : 0
         let risk = BuckMeLedgerService.riskProfile(monthExpenseCents: expense, budgetCents: budget)
-        let status = risk.isOverBudget ? "彻底爆仓" : (risk.mood == .glum ? "濒临红线" : "财务稳健")
+        let status = isCurrent ? risk.title : "历史账单"
 
         let days = BillingCycle.days(in: interval)
         let daysElapsed = BillingCycle.contains(now, in: interval) ? days.prefix { $0 <= now }.count : days.count
@@ -87,7 +90,11 @@ struct MonthlyReportData {
         }
 
         let verdict: String
-        if expenses.isEmpty {
+        if !isCurrent {
+            verdict = "历史预算和期末金库余额未留档。"
+        } else if budget == 0 {
+            verdict = "未设预算，仅统计本周期实际收支。"
+        } else if expenses.isEmpty {
             verdict = "本月零消费，史上最省。"
         } else if risk.isOverBudget {
             verdict = "本月已爆仓，下月离购物车远点。"
@@ -100,12 +107,16 @@ struct MonthlyReportData {
         }
 
         let title = BillingCycle.title(for: interval, startDay: config.cycleStartDay)
-        let vaultBal = LedgerBook.vaultBalance(in: allTransactions)
+        let year = Calendar.current.component(.year, from: interval.start)
+        let period = config.cycleStartDay == 1 ? title : "\(year)年 \(title)"
+        let vaultBal = isCurrent ? BuckMeLedgerService.macFundBalanceCents(
+            from: allTransactions, remoteBaseCents: config.lastSyncAt == nil ? nil : config.remoteMacFundCents
+        ) + (config.offlineVaultAdjustmentCents ?? 0) : 0
         return MonthlyReportData(
-            monthTitle: title, expenseCents: expense, incomeCents: income, vaultInCents: vaultIn,
+            monthTitle: title, periodLabel: period, isCurrent: isCurrent, expenseCents: expense, incomeCents: income, vaultInCents: vaultIn,
             budgetCents: budget, txCount: monthRows.count, dailyAverageCents: dailyAvg,
-            vaultBalanceCents: vaultBal, vaultGoalCents: config.vaultGoalCents,
-            vaultGoalName: config.vaultGoalName, mood: risk.mood, statusLabel: status,
+            vaultBalanceCents: vaultBal, vaultGoalCents: isCurrent ? config.vaultGoalCents : 0,
+            vaultGoalName: isCurrent ? config.vaultGoalName : "", mood: risk.mood, statusLabel: status,
             verdict: verdict, topSlices: topSlices, largestExpense: largest
         )
     }
@@ -116,6 +127,7 @@ struct MonthlyReportSheet: View {
     let data: MonthlyReportData
     @Environment(\.dismiss) private var dismiss
     @State private var darkPoster = true
+    @State private var includeDetails = false
     @State private var renderedImage: UIImage?
 
     var body: some View {
@@ -133,15 +145,18 @@ struct MonthlyReportSheet: View {
                         renderPoster()
                     }
 
-                    MonthlyReportPoster(data: data, dark: darkPoster)
+                    Toggle("在图片中显示真实金额、分类和备注", isOn: $includeDetails)
+                        .padding(.horizontal, 16)
+                        .onChange(of: includeDetails) { _, _ in renderPoster() }
+                    MonthlyReportPoster(data: data, dark: darkPoster, includeDetails: includeDetails)
                         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                         .shadow(color: .black.opacity(darkPoster ? 0.35 : 0.14), radius: 16, y: 8)
                         .padding(.horizontal, 16)
 
                     if let image = renderedImage {
-                        let fileTitle = data.monthTitle.replacingOccurrences(of: "/", with: "-")
+                        let fileTitle = data.periodLabel.replacingOccurrences(of: "/", with: "-")
                         ShareLink(item: ReportPNGTransfer(image: image, filename: "buckme-\(fileTitle)-战报.png"),
-                                  preview: SharePreview("buckme \(data.monthTitle) 账单战报", image: Image(uiImage: image))) {
+                                  preview: SharePreview("buckme \(data.periodLabel) 账单战报", image: Image(uiImage: image))) {
                             Label("保存或分享战报图", systemImage: "square.and.arrow.up")
                                 .font(.headline)
                                 .foregroundStyle(.white)
@@ -156,7 +171,7 @@ struct MonthlyReportSheet: View {
                         .padding(.horizontal, 16)
                     }
 
-                    Text("点上方按钮可直接「存储图像」到相册，或直接发给微信好友。")
+                    Text(includeDetails ? "图片包含账本明细，请确认预览后再分享。" : "当前图片仅包含周期和笔数。")
                         .font(.caption)
                         .foregroundStyle(BuckMeTheme.muted)
                         .padding(.bottom, 16)
@@ -175,17 +190,22 @@ struct MonthlyReportSheet: View {
     }
 
     private func renderPoster() {
-        let poster = MonthlyReportPoster(data: data, dark: darkPoster)
+        renderedImage = Self.image(data: data, dark: darkPoster, includeDetails: includeDetails)
+    }
+
+    static func image(data: MonthlyReportData, dark: Bool, includeDetails: Bool) -> UIImage? {
+        let poster = MonthlyReportPoster(data: data, dark: dark, includeDetails: includeDetails)
             .frame(width: 390)
         let renderer = ImageRenderer(content: poster)
         renderer.scale = 3.0
-        renderedImage = renderer.uiImage
+        return renderer.uiImage
     }
 }
 
 private struct MonthlyReportPoster: View {
     let data: MonthlyReportData
     let dark: Bool
+    let includeDetails: Bool
 
     private var bg: Color { dark ? Color(hex: "#0D0916") : Color(hex: "#F4F1FA") }
     private var cardBg: Color { dark ? Color(hex: "#19132A") : Color(hex: "#FFFFFF") }
@@ -196,11 +216,33 @@ private struct MonthlyReportPoster: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            headerBanner
-            if !data.topSlices.isEmpty { topCategoriesCard }
-            if let peak = data.largestExpense { largestCard(peak) }
-            vaultCard
-            footer
+            if includeDetails {
+                headerBanner
+                if !data.topSlices.isEmpty { topCategoriesCard }
+                if let peak = data.largestExpense { largestCard(peak) }
+                if data.isCurrent { vaultCard }
+                footer
+            } else {
+                BuckMeHeroCard(padding: 22) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        HStack {
+                            BuckMeLogoMark(color: .white, size: 24)
+                            Text(verbatim: "buckme").font(.headline.bold())
+                            Spacer()
+                            Text(data.periodLabel).font(.caption.bold())
+                        }
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("本周期已记录").font(.subheadline)
+                                Text("\(data.txCount) 笔").font(.largeTitle.bold().monospacedDigit())
+                            }
+                            Spacer()
+                            BuckMeMascotView(mood: .hopeful, size: 80)
+                        }
+                    }
+                }
+                Label("已隐藏账本明细", systemImage: "eye.slash").font(.footnote).foregroundStyle(muted)
+            }
         }
         .padding(18)
         .background(bg)
@@ -213,7 +255,7 @@ private struct MonthlyReportPoster: View {
                 HStack(spacing: 6) {
                     BuckMeLogoMark(color: .white, size: 22)
                     Text(verbatim: "buckme").font(.system(.headline, design: .rounded, weight: .black))
-                    Text("· \(data.monthTitle)").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.85))
+                    Text("· \(data.periodLabel)").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.85))
                     Spacer(minLength: 4)
                     Text(data.statusLabel).font(.caption2.bold()).buckMeHeroCapsule()
                 }
@@ -240,7 +282,7 @@ private struct MonthlyReportPoster: View {
                 .background(.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 12))
                 if data.budgetCents > 0 {
                     HStack(spacing: 8) {
-                        Text("预算 \(CurrencyFormat.shortYuan(data.budgetCents)) · 已用 \(Int((data.budgetRatio * 100).rounded()))%")
+                        Text("预算 \(CurrencyFormat.shortYuan(data.budgetCents)) · 已用 \(data.budgetRatio.formatted(.percent.precision(.fractionLength(0))))")
                             .font(.caption2.weight(.medium).monospacedDigit())
                         BuckMeHeroMeter(value: data.budgetRatio,
                                         color: data.budgetRatio > 1 ? Color(hex: "#FFB3C1") : .white)
@@ -330,7 +372,7 @@ private struct MonthlyReportPoster: View {
     private var vaultCard: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack {
-                Label(data.vaultGoalName, systemImage: "lock.fill")
+                Label("当前金库 · \(data.vaultGoalName)", systemImage: "lock.fill")
                     .font(.caption.bold()).foregroundStyle(accent)
                 Spacer()
                 Text("\(CurrencyFormat.shortYuan(data.vaultBalanceCents)) / \(CurrencyFormat.shortYuan(data.vaultGoalCents)) · \(Int((data.vaultRatio * 100).rounded()))%")
@@ -372,8 +414,8 @@ private struct ReportPNGTransfer: Transferable {
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let url = folder.appendingPathComponent(item.filename)
-            let data = item.image.pngData() ?? Data()
-            try data.write(to: url, options: .atomic)
+            guard let data = item.image.pngData() else { throw CocoaError(.fileWriteUnknown) }
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
             return SentTransferredFile(url)
         }
     }
