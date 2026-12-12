@@ -111,7 +111,10 @@ enum BuckMeTxType: String, Codable, CaseIterable {
         if !needsSync { syncedVaultContributionCents = vaultContributionCents }
     }
 
+    var hasValidAmount: Bool { (1...LedgerAmount.maximum).contains(amountCents) }
+
     var vaultContributionCents: Int64 {
-        BuckMeTxType.vaultContribution(type: typeRaw, cents: amountCents, deleted: deletedAt != nil)
+        guard hasValidAmount else { return 0 }
+        return BuckMeTxType.vaultContribution(type: typeRaw, cents: amountCents, deleted: deletedAt != nil)
     }
 }

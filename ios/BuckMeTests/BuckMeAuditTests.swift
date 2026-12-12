@@ -5,6 +5,30 @@ import XCTest
 
 final class BuckMeAuditTests: XCTestCase {
     @MainActor
+    func testReviewAmountsAndAllowedCorrections() {
+        let now = Date()
+        let invalid = BuckMeTransaction(typeRaw: "expense", amountCents: .max, categoryId: "food", occurredAt: now)
+        let invalidVault = BuckMeTransaction(typeRaw: "vault_out", amountCents: .min, categoryId: "vault_transfer", occurredAt: now)
+        let valid = BuckMeTransaction(typeRaw: "expense", amountCents: 150, categoryId: "food", occurredAt: now)
+        let rows = [invalid, invalidVault, valid]
+        XCTAssertEqual(LedgerBook.monthRows(rows, containing: now, startDay: 1, now: now).map(\.id), [valid.id])
+        XCTAssertEqual(LedgerBook.total(.expense, in: rows), 150)
+        let stats = BuckMeStoreStats(transactions: rows, remoteBaseCents: nil, now: now)
+        XCTAssertEqual(stats.monthExpenseCents, 150)
+        XCTAssertEqual(stats.macFundCents, 0)
+        XCTAssertFalse(TransactionDTO(invalidVault).allowsDirectionChange)
+        XCTAssertTrue(TransactionDTO(valid).allowsDirectionChange)
+        valid.sourceRaw = "shortcut_ocr"
+        XCTAssertTrue(TransactionDTO(valid).allowsDirectionChange)
+        valid.sourceRaw = "vessel_tutoring"
+        valid.typeRaw = "income"
+        XCTAssertFalse(TransactionDTO(valid).allowsDirectionChange)
+        valid.sourceRaw = "manual"
+        valid.deletedAt = now
+        XCTAssertFalse(TransactionDTO(valid).allowsDirectionChange)
+    }
+
+    @MainActor
     func testPrivatePosterPNGIsIndependentOfAmountsNotesAndGoals() throws {
         let now = try XCTUnwrap(SyncWire.date("2026-12-28T12:00:00Z"))
         let row = BuckMeTransaction(typeRaw: "expense", amountCents: 125, categoryId: "food", note: "示例甲", occurredAt: now)
@@ -198,7 +222,8 @@ final class BuckMeAuditTests: XCTestCase {
             XCTAssertEqual(request.url?.absoluteString, "https://b.example/api/buckme/health")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer draft-B")
         }
-        XCTAssertThrowsError(try manager.saveConnection(draft))
+        let container = try ModelContainer(for: BuckMeTransaction.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        XCTAssertThrowsError(try manager.saveConnection(draft, context: container.mainContext))
         XCTAssertEqual(writes, 1)
         XCTAssertEqual(manager.config.baseURLString, "https://a.example")
         XCTAssertEqual(manager.config.lastSyncAt, cursor)

@@ -28,7 +28,7 @@ final class BuckMeSyncTests: XCTestCase {
         let container = try ModelContainer(for: BuckMeTransaction.self, BuckMeCategory.self,
                                            configurations: ModelConfiguration(isStoredInMemoryOnly: true))
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "buckme.audit." + UUID().uuidString))
-        let manager = SyncManager(defaults: defaults, readToken: { _ in "fixture" }, transport: { request in
+        let manager = SyncManager(defaults: defaults, readToken: { _ in "fixture" }, writeToken: { _, _ in }, transport: { request in
             let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
             return (try JSONSerialization.data(withJSONObject: response(request)), http)
         })
@@ -118,6 +118,105 @@ final class BuckMeSyncTests: XCTestCase {
         XCTAssertEqual(writes, 1)
         XCTAssertTrue(row.needsSync)
         XCTAssertEqual(row.note, "edited")
+    }
+
+    @MainActor
+    func testOneOversizedRecordDoesNotHoldUpOtherPagesOrAdvanceItsAcknowledgement() async throws {
+        let remote = snapshot(ledger: "aaaa")
+        var counts: [Int] = []
+        let (manager, container) = try fixture { request in
+            guard request.httpMethod == "POST" else { return remote }
+            let data = try? JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
+            let rows = data?["transactions"] as? [[String: Any]] ?? []
+            let ids = rows.compactMap { $0["id"] as? String }
+            if counts.count < 2 { XCTAssertFalse(ids.contains("oversized")) }
+            counts.append(ids.count)
+            return ["ok": true, "accepted_tx_ids": ids, "accepted_category_ids": []]
+        }
+        let context = container.mainContext
+        for index in 0..<501 {
+            context.insert(BuckMeTransaction(id: "tx-\(index)", typeRaw: "expense", amountCents: 1, categoryId: "food"))
+        }
+        let invalid = BuckMeTransaction(id: "oversized", typeRaw: "expense", amountCents: LedgerAmount.maximum + 1, categoryId: "food")
+        context.insert(invalid)
+        let result = await manager.syncNow(context: context)
+        XCTAssertFalse(result)
+        XCTAssertTrue(manager.lastStatusMessage.contains(invalid.id))
+        XCTAssertEqual(counts, [500, 1])
+        let dirty = try context.fetch(FetchDescriptor<BuckMeTransaction>(predicate: #Predicate { $0.needsSync }))
+        XCTAssertEqual(dirty.map(\.id), [invalid.id])
+        invalid.amountCents = 50
+        let retried = await manager.syncNow(context: context)
+        XCTAssertTrue(retried, manager.lastStatusMessage)
+        XCTAssertFalse(invalid.needsSync)
+        XCTAssertEqual(counts, [500, 1, 1])
+    }
+
+    @MainActor
+    func testPartialUploadAndUnrelatedAcknowledgementDoNotClearPendingRows() async throws {
+        let remote = snapshot(ledger: "aaaa")
+        var writes = 0
+        let (manager, container) = try fixture { request in
+            guard request.httpMethod == "POST" else { return remote }
+            writes += 1
+            let data = try? JSONSerialization.jsonObject(with: request.httpBody!) as? [String: Any]
+            let ids = (data?["transactions"] as? [[String: Any]])?.compactMap { $0["id"] as? String } ?? []
+            return ["ok": true, "accepted_tx_ids": writes == 2 ? ["other"] : ids, "accepted_category_ids": []]
+        }
+        let context = container.mainContext
+        for index in 0..<502 {
+            context.insert(BuckMeTransaction(id: "retry-\(index)", typeRaw: "expense", amountCents: 2, categoryId: "food"))
+        }
+        let start = "2026-10-01T00:00:00.000Z"
+        manager.config.lastSyncAt = start
+        let dirty = FetchDescriptor<BuckMeTransaction>(predicate: #Predicate { $0.needsSync })
+        let failed = await manager.syncNow(context: context)
+        XCTAssertFalse(failed)
+        XCTAssertEqual(manager.config.lastSyncAt, start)
+        XCTAssertEqual(try context.fetchCount(dirty), 502)
+        let success = await manager.syncNow(context: context)
+        XCTAssertTrue(success, manager.lastStatusMessage)
+        XCTAssertEqual(try context.fetchCount(dirty), 0)
+        XCTAssertEqual(manager.config.lastSyncAt, stamp)
+        XCTAssertEqual(writes, 4)
+    }
+
+    @MainActor
+    func testConcurrentBudgetWriteAfterUploadStillNeedsAChoice() async throws {
+        var uploaded = false
+        let (manager, container) = try fixture { request in
+            if request.httpMethod == "POST" {
+                uploaded = true
+                return ["ok": true, "accepted_tx_ids": [], "accepted_category_ids": []]
+            }
+            return self.snapshot(ledger: "aaaa", budget: uploaded ? 3500 : 1000)
+        }
+        manager.saveMonthlyBudget(2000)
+        let success = await manager.syncNow(context: container.mainContext)
+        XCTAssertFalse(success)
+        XCTAssertTrue(uploaded)
+        XCTAssertEqual(manager.budgetConflict?.cents, 3500)
+        XCTAssertEqual(manager.config.pendingBudgetCents, 2000)
+        XCTAssertEqual(manager.config.monthlyBudgetCents, 2000)
+    }
+
+    @MainActor
+    func testDisconnectAndReconnectKeepTheLastVisibleTotalsUntilAValidSync() throws {
+        let (manager, container) = try fixture { _ in XCTFail("No network needed"); return [:] }
+        let context = container.mainContext
+        manager.config.remoteTutoringEarnedCents = 50_000
+        let row = BuckMeTransaction(typeRaw: "vault_in", amountCents: 200, categoryId: "vault_transfer", needsSync: false)
+        context.insert(row)
+        row.amountCents = 300
+        row.needsSync = true
+        try context.save()
+        for address in ["", "https://another.example"] {
+            try manager.saveConnection(SyncConnection(address: address), context: context)
+            XCTAssertNil(manager.config.lastSyncAt)
+            XCTAssertNil(manager.config.ledgerId)
+            XCTAssertEqual(manager.config.offlineVaultAdjustmentCents, 12_100)
+            XCTAssertEqual(manager.config.remoteTutoringEarnedCents, 50_000)
+        }
     }
 
     @MainActor

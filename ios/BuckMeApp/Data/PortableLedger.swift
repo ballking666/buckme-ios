@@ -36,14 +36,7 @@ struct PortableLedger: Codable {
         transactions = rows.map(TransactionDTO.init)
         self.categories = categories.map(CategoryDTO.init)
         monthlyBudgetCents = config.monthlyBudgetCents
-        var adjustment = config.offlineVaultAdjustmentCents ?? 0
-        if config.lastSyncAt != nil {
-            let balance = BuckMeLedgerService.macFundBalanceCents(from: rows, remoteBaseCents: config.remoteMacFundCents)
-            let standalone = BuckMeLedgerService.macFundBalanceCents(from: rows, remoteBaseCents: nil)
-            let delta = balance.subtractingReportingOverflow(standalone)
-            guard !delta.overflow else { throw Issue.invalid }
-            adjustment = delta.partialValue
-        }
+        let adjustment = try config.vaultAdjustment(for: rows)
         settings = Settings(cycleStartDay: config.cycleStartDay, vaultGoalCents: config.vaultGoalCents,
                             vaultGoalName: config.vaultGoalName, vaultAdjustmentCents: adjustment,
                             tutoringEarnedCents: config.remoteTutoringEarnedCents,

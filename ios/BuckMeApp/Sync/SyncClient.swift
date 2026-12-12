@@ -42,6 +42,15 @@ struct SyncConfig: Codable {
         self.vaultGoalName = trimmed.isEmpty ? "储备金库" : trimmed
     }
 
+    func vaultAdjustment(for rows: [BuckMeTransaction]) throws -> Int64 {
+        guard lastSyncAt != nil else { return offlineVaultAdjustmentCents ?? 0 }
+        let balance = BuckMeLedgerService.macFundBalanceCents(from: rows, remoteBaseCents: remoteMacFundCents)
+        let standalone = BuckMeLedgerService.macFundBalanceCents(from: rows, remoteBaseCents: nil)
+        let delta = balance.subtractingReportingOverflow(standalone)
+        guard !delta.overflow else { throw SyncFailure.vaultConflict }
+        return delta.partialValue
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         baseURLString = (try? c.decodeIfPresent(String.self, forKey: .baseURLString)) ?? ""
@@ -148,6 +157,10 @@ struct TransactionDTO: Codable, Equatable {
     let categoryId, note, source: String
     let occurredAt, updatedAt: Date
     let deletedAt: Date?
+
+    var allowsDirectionChange: Bool {
+        deletedAt == nil && (type == "expense" || type == "income") && (source == "manual" || source == "shortcut_ocr")
+    }
 
     init(_ row: BuckMeTransaction) {
         id = row.id
@@ -265,7 +278,7 @@ private enum SyncFailure: LocalizedError {
         case .budgetChanged: return "云端和本机预算都改过，请选择要保留的预算。"
         case .vaultConflict: return "记录已合并，金库出现负余额。请在账单核对存取记录并补正。"
         case .conflict: return "云端数据刚有变化，请重新同步并核对。"
-        case let .invalidAmount(id): return "记录 \(id) 金额超限，请在账单中更正后重试。"
+        case let .invalidAmount(id): return "记录 \(id) 的金额无效，已跳过。请在账单的「待核对」中更正。"
         }
     }
 }
@@ -327,10 +340,15 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
 
     func loadToken() -> String { config.baseURLString.isEmpty ? "" : (try? readToken(account)) ?? "" }
 
-    func saveConnection(_ draft: SyncConnection) throws {
+    func saveConnection(_ draft: SyncConnection, context: ModelContext) throws {
         guard !isSyncing else { throw SyncFailure.credentialsChanged }
         guard draft.address.isEmpty || draft.url != nil else { throw SyncFailure.address }
         let switching = draft.address != config.baseURLString
+        var adjustment = config.offlineVaultAdjustmentCents
+        if switching, config.lastSyncAt != nil {
+            let rows = try context.fetch(FetchDescriptor<BuckMeTransaction>())
+            adjustment = try config.vaultAdjustment(for: rows)
+        }
         // The old connection and cursor stay live until the new credential has been stored.
         if !draft.address.isEmpty {
             if !switching, try readToken(account) == draft.token { return }
@@ -345,9 +363,15 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         budgetConflict = nil
         lastStatusMessage = draft.address.isEmpty ? "已关闭双端同步" : "同步设置已保存"
         guard switching else { return }
-        config = SyncConfig(baseURLString: draft.address, monthlyBudgetCents: config.monthlyBudgetCents,
-                            pendingBudgetCents: config.pendingBudgetCents, vaultGoalCents: config.vaultGoalCents,
-                            vaultGoalName: config.vaultGoalName, cycleStartDay: config.cycleStartDay)
+        var next = config
+        next.baseURLString = draft.address
+        next.lastSyncAt = nil
+        next.ledgerId = nil
+        next.lastTransactionMs = nil
+        next.budgetUpdatedAt = nil
+        next.remoteMacFundCents = 0
+        next.offlineVaultAdjustmentCents = adjustment
+        config = next
     }
 
     func saveCycleStartDay(_ day: Int) {
@@ -470,7 +494,8 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
     }
 
     func approveReconciliation() {
-        guard !isSyncing else { return }
+        guard !isSyncing, let review = ledgerReview, review != "legacy" else { return }
+        if config.pendingBudgetCents == nil { config.pendingBudgetCents = config.monthlyBudgetCents }
         approvedReplacement = ledgerReview
     }
 
@@ -547,7 +572,9 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         if cursor != nil { descriptor.predicate = #Predicate { $0.needsSync } }
         let txs = try context.fetch(descriptor)
         let cats = try context.fetch(FetchDescriptor<BuckMeCategory>())
-        let sent = SyncPush(transactions: txs.map(TransactionDTO.init),
+        let invalid = Set(txs.filter { !(1...LedgerAmount.maximum).contains($0.amountCents) }.map(\.id))
+        for row in txs where invalid.contains(row.id) && !row.needsSync { row.needsSync = true }
+        let sent = SyncPush(transactions: txs.filter { !invalid.contains($0.id) }.map(TransactionDTO.init),
                             categories: cats.filter { cursor == nil || $0.syncedAt != $0.updatedAt }.map(CategoryDTO.init),
                             monthlyBudgetCents: budget)
         let writing = !sent.transactions.isEmpty || !sent.categories.isEmpty || budget != nil
@@ -561,17 +588,24 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
             budgetConflict = (head.vault.monthlyBudgetCents, remote)
             throw SyncFailure.budgetChanged
         }
-        if let invalid = sent.transactions.first(where: { !(1...LedgerAmount.maximum).contains($0.amountCents) }) {
-            throw SyncFailure.invalidAmount(invalid.id)
-        }
         var acceptedTx = Set<String>(), acceptedCats = Set<String>()
         if writing {
-            let body = try await Task.detached { try SyncWire.encode(sent) }.value
-            let data = try await request("push", base: base, token: token, body: body, head: head)
-            let ack = try SyncWire.decode(PushReply.self, from: data)
-            guard ack.ok else { throw SyncFailure.response }
-            acceptedTx = Set(ack.acceptedTxIds)
-            acceptedCats = Set(ack.acceptedCategoryIds)
+            // Stable row IDs make a retry safe even if an earlier page was committed before disconnection.
+            let count = sent.transactions.count
+            let size = head.ledgerId == nil ? max(1, count) : 500
+            for start in stride(from: 0, to: max(1, count), by: size) {
+                let batch = SyncPush(transactions: Array(sent.transactions[start..<min(start + size, count)]),
+                                     categories: start == 0 ? sent.categories : [],
+                                     monthlyBudgetCents: start == 0 ? budget : nil)
+                let body = try await Task.detached { try SyncWire.encode(batch) }.value
+                try Task.checkCancellation()
+                let data = try await request("push", base: base, token: token, body: body, head: head)
+                let ack = try SyncWire.decode(PushReply.self, from: data)
+                guard ack.ok, Set(ack.acceptedTxIds).isSubset(of: batch.transactions.map(\.id)),
+                      Set(ack.acceptedCategoryIds).isSubset(of: batch.categories.map(\.id)) else { throw SyncFailure.response }
+                acceptedTx.formUnion(ack.acceptedTxIds)
+                acceptedCats.formUnion(ack.acceptedCategoryIds)
+            }
             // A rejected stale local row may predate the cursor. Fetch the winner in that case.
             if sent.transactions.contains(where: { !acceptedTx.contains($0.id) }) ||
                sent.categories.contains(where: { !acceptedCats.contains($0.id) }) { cursor = nil }
@@ -581,6 +615,15 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         guard version == connectionVersion else { throw SyncFailure.credentialsChanged }
         guard pull.ledgerId == head.ledgerId else { throw SyncFailure.ledgerChanged }
         if writing { try checkLedger(pull, context: context, approval: approval) }
+        if acceptedTx.count < sent.transactions.count || acceptedCats.count < sent.categories.count {
+            guard Set(sent.transactions.map(\.id)).isSubset(of: acceptedTx.union(pull.transactions.map(\.id))),
+                  Set(sent.categories.map(\.id)).isSubset(of: acceptedCats.union(pull.categories.map(\.id)))
+            else { throw SyncFailure.response }
+        }
+        if let budget, budget != pull.vault.monthlyBudgetCents, let remote = pull.budgetUpdatedAt {
+            budgetConflict = (pull.vault.monthlyBudgetCents, remote)
+            throw SyncFailure.budgetChanged
+        }
 
         // Re-fetch only touched IDs after the network wait. An edit in flight must survive its earlier acknowledgement.
         if context.hasChanges { try context.save() }
@@ -612,6 +655,7 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         for tx in pull.transactions {
             if let row = rows[tx.id] {
                 row.syncedVaultContributionCents = tx.vaultContribution
+                if invalid.contains(row.id) { continue }
                 let staleRestore = row.deletedAt != nil && tx.deletedAt == nil && SyncWire.micros(tx.updatedAt) == SyncWire.micros(row.updatedAt)
                 if staleRestore { row.needsSync = true }
                 else if wins(tx.updatedAt, row.updatedAt, edited: editedTx.contains(tx.id)) { tx.apply(to: row) }
@@ -655,6 +699,7 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         budgetConflict = nil
         if refresh { refreshWidget(in: context) }
         if pull.vault.macFundCents < 0 { throw SyncFailure.vaultConflict }
+        if let id = invalid.sorted().first { throw SyncFailure.invalidAmount(id) }
         return next.pendingBudgetCents != nil || rows.values.contains(where: \.needsSync)
             || categories.values.contains(where: { $0.syncedAt != $0.updatedAt })
     }

@@ -80,12 +80,12 @@ enum LedgerBook {
     static func monthRows(_ rows: [BuckMeTransaction], containing date: Date, startDay: Int? = nil,
                           now: Date = .now) -> [BuckMeTransaction] {
         let cycle = BillingCycle.interval(containing: date, startDay: startDay ?? SyncManager.shared.config.cycleStartDay)
-        return rows.filter { $0.deletedAt == nil && $0.occurredAt <= now && BillingCycle.contains($0.occurredAt, in: cycle) }
+        return rows.filter { $0.deletedAt == nil && $0.hasValidAmount && $0.occurredAt <= now && BillingCycle.contains($0.occurredAt, in: cycle) }
     }
 
     static func total(_ type: BuckMeTxType, in rows: [BuckMeTransaction]) -> Int64 {
         rows.reduce(0) { sum, row in
-            row.deletedAt == nil && row.typeRaw == type.rawValue ? sum + row.amountCents : sum
+            row.deletedAt == nil && row.hasValidAmount && row.typeRaw == type.rawValue ? sum + row.amountCents : sum
         }
     }
 
@@ -103,7 +103,7 @@ enum LedgerBook {
 
     // Keep an explicit deletion excluded even when an older aggregate still includes the lesson.
     static func tutoringCoverage(in rows: [BuckMeTransaction], earned: Int64) -> (unitemized: Int64, review: Bool) {
-        let lessons = rows.filter { $0.sourceRaw == "vessel_tutoring" && $0.typeRaw == BuckMeTxType.income.rawValue }
+        let lessons = rows.filter { $0.hasValidAmount && $0.sourceRaw == "vessel_tutoring" && $0.typeRaw == BuckMeTxType.income.rawValue }
         let gross = lessons.reduce(Int64(0)) { $0 + $1.amountCents }
         return (max(0, earned - gross), !lessons.isEmpty && earned > 0
             && (gross != earned || lessons.contains { $0.deletedAt != nil }))

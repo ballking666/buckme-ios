@@ -128,7 +128,7 @@ struct SyncSettingsView: View {
             if draft.address.isEmpty {
                 Text("保留本机账本并移除当前连接的令牌。服务器上的数据不会被删除。")
             } else {
-                Text("目标为 \(draft.address)。启用后可自动同步本机 \(uploadCount) 条记录，包括备注、已删除记录、分类和待同步预算。请确认这是你的账本。")
+                Text("目标为 \(draft.address)。启用后可自动同步本机 \(uploadCount) 条记录，包括备注、已删除记录、分类和待同步预算。首次同步成功后将采用服务器的金库与课费汇总。请确认这是你的账本。")
             }
         }
         .onAppear {
@@ -194,7 +194,7 @@ struct SyncSettingsView: View {
 
     private func saveConnection() {
         do {
-            try sync.saveConnection(draft)
+            try sync.saveConnection(draft, context: context)
             address = sync.config.baseURLString
             token = sync.loadToken()
             tested = nil

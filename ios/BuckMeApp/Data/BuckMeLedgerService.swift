@@ -35,7 +35,7 @@ struct BuckMeStoreStats {
     init(transactions: [BuckMeTransaction], remoteBaseCents: Int64?, now: Date = .now, cycleStartDay: Int = 1) {
         let calendar = Calendar.current
         let cycle = BillingCycle.interval(containing: now, startDay: cycleStartDay, calendar: calendar)
-        for row in transactions where row.typeRaw == "expense" && row.deletedAt == nil && row.occurredAt <= now {
+        for row in transactions where row.typeRaw == "expense" && row.deletedAt == nil && row.hasValidAmount && row.occurredAt <= now {
             if BillingCycle.contains(row.occurredAt, in: cycle) {
                 monthExpenseCents += row.amountCents
                 if calendar.isDate(row.occurredAt, inSameDayAs: now) { todayExpenseCents += row.amountCents }
