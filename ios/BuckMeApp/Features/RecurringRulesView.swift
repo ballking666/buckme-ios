@@ -14,13 +14,18 @@ private extension RecurringCadence {
 
 @MainActor
 struct RecurringRulesView: View {
+    @Environment(\.modelContext) private var context
     @ObservedObject private var store = RecurringStore.shared
     @ObservedObject private var privacy = PrivacyManager.shared
     @Query(sort: \BuckMeCategory.sortOrder) private var categories: [BuckMeCategory]
     @State private var editing: RecurringRule?
+    @State private var resuming: RecurringRule?
+    @State private var missedCount = 0
+    @State private var previewFailed = false
 
     var body: some View {
         List {
+            if let error = store.lastError { Text(error).foregroundStyle(BuckMeTheme.danger) }
             ForEach(store.rules) { rule in
                 let category = categories.first { $0.id == rule.categoryId }
                 HStack(spacing: 10) {
@@ -40,7 +45,8 @@ struct RecurringRulesView: View {
                     }
                     .buttonStyle(.plain)
                     Toggle("启用\(rule.title)", isOn: Binding(get: { rule.isEnabled }, set: { enabled in
-                        if enabled != rule.isEnabled { store.toggle(rule.id) }
+                        guard enabled != rule.isEnabled else { return }
+                        if enabled { preview(rule) } else { store.toggle(rule.id) }
                     }))
                     .labelsHidden()
                 }
@@ -53,6 +59,15 @@ struct RecurringRulesView: View {
             if store.rules.isEmpty { ContentUnavailableView("暂无固定账", systemImage: "repeat") }
         }
         .navigationTitle("周期固定账").navigationBarTitleDisplayMode(.inline)
+        .alert("恢复这项固定账？", isPresented: Binding(get: { resuming != nil }, set: { if !$0 { resuming = nil } }),
+               presenting: resuming) { rule in
+            Button("从今天继续") { resume(rule, includeMissed: false) }
+            Button("另补记过去 \(missedCount) 笔") { resume(rule, includeMissed: true) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("最近 90 天内有 \(missedCount) 笔尚未记入。今天到期的记录会照常生成。")
+        }
+        .alert("暂时无法核对历史记录，请重试", isPresented: $previewFailed) { Button("知道了") {} }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -69,6 +84,28 @@ struct RecurringRulesView: View {
                 if exists { store.update(edited) } else { store.add(edited) }
             }
         }
+    }
+
+    private func preview(_ rule: RecurringRule) {
+        var candidate = rule
+        candidate.isEnabled = true
+        let now = Date()
+        do {
+            let previous = RecurringEngine.dueOccurrences(for: candidate, upTo: now)
+                .filter { $0.date < Calendar.current.startOfDay(for: now) }
+            missedCount = try previous.filter {
+                let id = RecurringEngine.transactionID(ruleID: candidate.id, dateKey: $0.key)
+                return try !LedgerBook.contains(id: id, in: context)
+            }.count
+            if missedCount == 0 { resume(rule, includeMissed: false) }
+            else { resuming = rule }
+        } catch { previewFailed = true }
+    }
+
+    private func resume(_ rule: RecurringRule, includeMissed: Bool) {
+        guard store.rules.contains(where: { $0.id == rule.id && !$0.isEnabled }) else { return }
+        store.toggle(rule.id, includeMissed: includeMissed)
+        _ = store.applyDue(in: context)
     }
 }
 
@@ -95,9 +132,7 @@ private struct RecurringRuleEditor: View {
     }
 
     private var parsedAmount: Int64? {
-        // Vessel and D1 both require a JavaScript-safe integer number of cents.
-        guard let cents = LedgerAmount.cents(amount), cents <= 9_007_199_254_740_991 else { return nil }
-        return cents
+        LedgerAmount.cents(amount)
     }
 
     private var monthly: Binding<Bool> {
@@ -148,6 +183,12 @@ private struct RecurringRuleEditor: View {
                         }
                     }
                     DatePicker("开始日期", selection: $draft.startDate, displayedComponents: .date)
+                    if isNew {
+                        let due = RecurringEngine.dueOccurrences(for: draft, upTo: .now).count
+                        Text("下次启用时将补记 \(due) 笔，最多回看 90 天。").font(.footnote)
+                    } else {
+                        Text("改价、改期或更换分类和类型从今天起生效，不追溯过去的账单。").font(.footnote)
+                    }
                 }
             }
             .navigationTitle(isNew ? "新建固定账" : "编辑固定账").navigationBarTitleDisplayMode(.inline)

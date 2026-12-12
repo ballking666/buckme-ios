@@ -50,9 +50,14 @@ struct SettingsView: View {
                 ShareLink(item: backup(.csv), preview: SharePreview("buckme 账单.csv")) {
                     menuRow("导出账单表格（CSV）", symbol: "tablecells", color: .green)
                 }
+                .disabled(privacy.hideAmounts)
                 ShareLink(item: backup(.json), preview: SharePreview("buckme 账本.json")) {
-                    menuRow("导出完整账本（JSON）", symbol: "square.and.arrow.up", color: .indigo)
+                    menuRow("备份账本与固定账（JSON）", symbol: "square.and.arrow.up", color: .indigo)
                 }
+                .disabled(privacy.hideAmounts)
+                BackupRestoreView()
+                Text(privacy.hideAmounts ? "显示金额后可导出。文件包含真实金额和备注。" : "CSV 仅含有效流水。JSON 另含删除记录、分类、预算周期、金库目标、课费汇总与固定账进度，不含密钥、商户记忆或同步连接。请妥善保管明文文件。")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             Section {
                 NavigationLink { SoundHapticLabView() } label: {
@@ -61,6 +66,11 @@ struct SettingsView: View {
                 Toggle("启动时隐藏金额", isOn: $privacy.hideOnLaunch)
                 Toggle("Face ID 锁定", isOn: Binding(get: { lock.lockEnabled }, set: setLock))
                     .disabled(settingLock)
+                if !BuckMeWidgetSnapshot.hasSharedContainer {
+                    Text("小组件共享容器不可用。请检查重签后的 App Group。").font(.footnote)
+                } else if privacy.hideAmounts || privacy.hideOnLaunch || lock.lockEnabled {
+                    Text("应用锁或金额保护开启期间，小组件不展示账本金额。").font(.footnote)
+                }
                 if let message = lock.authError, !lock.lockEnabled {
                     Text(message).font(.caption).foregroundStyle(BuckMeTheme.muted)
                 }
@@ -145,8 +155,9 @@ struct SettingsView: View {
             case .csv:
                 return Data(LedgerCSVExporter.export(transactions: rows, categories: categories).utf8)
             case .json:
-                return try BuckMeLedgerService.exportJSON(transactions: rows, categories: categories,
-                                                          budgetCents: SyncManager.shared.config.monthlyBudgetCents)
+                let backup = try PortableLedger(transactions: rows, categories: categories,
+                                                config: SyncManager.shared.config, rules: RecurringStore.shared.rules)
+                return try SyncWire.encode(backup)
             }
         }
     }
@@ -169,7 +180,7 @@ private struct LedgerBackup: Transferable {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let url = folder.appendingPathComponent(format == .csv ? "buckme-账单.csv" : "buckme-账本.json")
-        try data.write(to: url, options: .atomic)
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
         return SentTransferredFile(url)
     }
 }

@@ -27,6 +27,15 @@ struct RecurringRule: Codable, Identifiable, Equatable {
 }
 
 enum RecurringEngine {
+    static func skipPastOccurrences(_ rule: inout RecurringRule, now: Date, calendar: Calendar) {
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: calendar.startOfDay(for: now))!
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        let parts = gregorian.dateComponents([.year, .month, .day], from: yesterday)
+        let key = String(format: "%04d-%02d-%02d", parts.year!, parts.month!, parts.day!)
+        rule.lastAppliedKey = max(key, rule.lastAppliedKey ?? "")
+    }
+
     static func dueOccurrences(for rule: RecurringRule, upTo now: Date,
                                calendar: Calendar = .current) -> [(key: String, date: Date)] {
         guard rule.isEnabled else { return [] }
@@ -60,10 +69,16 @@ enum RecurringEngine {
 
     @MainActor
     static func applyDueRules(rules: inout [RecurringRule], in context: ModelContext, now: Date = .now,
-                              calendar: Calendar = .current) -> Int {
+                              calendar: Calendar = .current, onFailure: ((Error) -> Void)? = nil) -> Int {
         let due = rules.map { dueOccurrences(for: $0, upTo: now, calendar: calendar) }
-        guard due.contains(where: { !$0.isEmpty }),
-              let rows = try? context.fetch(FetchDescriptor<BuckMeTransaction>()) else { return 0 }
+        guard due.contains(where: { !$0.isEmpty }) else { return 0 }
+        let rows: [BuckMeTransaction]
+        do {
+            let pending = zip(rules, due).flatMap { rule, dates in
+                dates.map { transactionID(ruleID: rule.id, dateKey: $0.key) }
+            }
+            rows = try context.fetch(FetchDescriptor<BuckMeTransaction>(predicate: #Predicate { pending.contains($0.id) }))
+        } catch { onFailure?(error); return 0 }
         // Tombstones reserve their IDs just like live entries.
         var ids = Set(rows.map(\.id))
         var count = 0
@@ -80,7 +95,7 @@ enum RecurringEngine {
             }
         }
         if count > 0 {
-            do { try LedgerBook.save(context) } catch { return 0 }
+            do { try LedgerBook.save(context) } catch { onFailure?(error); return 0 }
         }
         for (index, occurrences) in due.enumerated() {
             if let last = occurrences.last { rules[index].lastAppliedKey = last.key }
@@ -93,6 +108,7 @@ enum RecurringEngine {
 final class RecurringStore: ObservableObject {
     static let shared = RecurringStore()
     private static let key = "buckme.recurring.rules.v1"
+    @Published private(set) var lastError: String?
     @Published private(set) var rules: [RecurringRule] {
         didSet {
             if let data = try? JSONEncoder().encode(rules) { defaults.set(data, forKey: Self.key) }
@@ -112,24 +128,39 @@ final class RecurringStore: ObservableObject {
         rules.append(newRule)
     }
 
-    func update(_ rule: RecurringRule) {
+    func update(_ rule: RecurringRule, now: Date = .now, calendar: Calendar = .current) {
         guard let index = rules.firstIndex(where: { $0.id == rule.id }) else { return }
         var edited = rule
         edited.cadence = rule.cadence.clamped
         edited.lastAppliedKey = rules[index].lastAppliedKey
+        let old = rules[index]
+        if old.amountCents != edited.amountCents || old.cadence != edited.cadence
+            || old.typeRaw != edited.typeRaw || old.startDate != edited.startDate || old.categoryId != edited.categoryId {
+            RecurringEngine.skipPastOccurrences(&edited, now: now, calendar: calendar)
+        }
         rules[index] = edited
     }
 
-    func toggle(_ id: String) {
+    func toggle(_ id: String, includeMissed: Bool = false, now: Date = .now, calendar: Calendar = .current) {
         guard let index = rules.firstIndex(where: { $0.id == id }) else { return }
-        rules[index].isEnabled.toggle()
+        var updated = rules[index]
+        updated.isEnabled.toggle()
+        if updated.isEnabled && !includeMissed {
+            RecurringEngine.skipPastOccurrences(&updated, now: now, calendar: calendar)
+        }
+        rules[index] = updated
     }
+
+    func restore(_ restored: [RecurringRule]) { rules = restored }
 
     func delete(_ id: String) { rules.removeAll { $0.id == id } }
 
     func applyDue(in context: ModelContext) -> Int {
         var updated = rules
-        let count = RecurringEngine.applyDueRules(rules: &updated, in: context)
+        lastError = nil
+        let count = RecurringEngine.applyDueRules(rules: &updated, in: context) { _ in
+            self.lastError = "固定账未能保存，下次打开时将重试。"
+        }
         if rules != updated { rules = updated }
         return count
     }

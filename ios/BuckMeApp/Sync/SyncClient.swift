@@ -10,6 +10,7 @@ struct SyncConfig: Codable {
     var ledgerId: String?
     var lastTransactionMs: Int64?
     var budgetUpdatedAt: String?
+    var offlineVaultAdjustmentCents: Int64?
     var remoteMacFundCents: Int64 = 0
     var remoteTutoringEarnedCents: Int64 = 0
     var remoteTutoringAllocatedCents: Int64 = 0
@@ -19,7 +20,7 @@ struct SyncConfig: Codable {
 
     enum CodingKeys: String, CodingKey {
         case baseURLString, monthlyBudgetCents, lastSyncAt, remoteMacFundCents
-        case ledgerId, lastTransactionMs, budgetUpdatedAt
+        case ledgerId, lastTransactionMs, budgetUpdatedAt, offlineVaultAdjustmentCents
         case remoteTutoringEarnedCents, remoteTutoringAllocatedCents, pendingBudgetCents
         case vaultGoalCents, vaultGoalName, cycleStartDay
     }
@@ -50,6 +51,7 @@ struct SyncConfig: Codable {
         ledgerId = try c.decodeIfPresent(String.self, forKey: .ledgerId)
         lastTransactionMs = try c.decodeIfPresent(Int64.self, forKey: .lastTransactionMs)
         budgetUpdatedAt = try c.decodeIfPresent(String.self, forKey: .budgetUpdatedAt)
+        offlineVaultAdjustmentCents = try c.decodeIfPresent(Int64.self, forKey: .offlineVaultAdjustmentCents)
         remoteMacFundCents = (try? c.decodeIfPresent(Int64.self, forKey: .remoteMacFundCents)) ?? 0
         remoteTutoringEarnedCents = (try? c.decodeIfPresent(Int64.self, forKey: .remoteTutoringEarnedCents)) ?? 0
         remoteTutoringAllocatedCents = (try? c.decodeIfPresent(Int64.self, forKey: .remoteTutoringAllocatedCents)) ?? 0
@@ -648,6 +650,7 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         do { try context.save() } catch { context.rollback(); throw error }
         var next = config
         next.lastSyncAt = pull.serverTime
+        next.offlineVaultAdjustmentCents = nil
         next.ledgerId = pull.ledgerId
         next.lastTransactionMs = pull.lastTransactionMs
         next.budgetUpdatedAt = pull.budgetUpdatedAt
@@ -670,8 +673,9 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
     }
 
     func refreshWidget(transactions: [BuckMeTransaction]) {
-        let stats = BuckMeStoreStats(transactions: transactions,
+        var stats = BuckMeStoreStats(transactions: transactions,
             remoteBaseCents: config.lastSyncAt == nil ? nil : config.remoteMacFundCents, cycleStartDay: config.cycleStartDay)
+        if config.lastSyncAt == nil { stats.macFundCents += config.offlineVaultAdjustmentCents ?? 0 }
         let budget = config.monthlyBudgetCents
         let mood = BuckMeLedgerService.riskProfile(monthExpenseCents: stats.monthExpenseCents, budgetCents: budget).mood
         BuckMeLedgerService.writeWidgetSnapshot(todayExpenseCents: stats.todayExpenseCents,

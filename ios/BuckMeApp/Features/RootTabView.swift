@@ -54,7 +54,9 @@ struct RootTabView: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             guard phase == .active else { return }
             let count = RecurringStore.shared.applyDue(in: context)
-            if count > 0 {
+            if let error = RecurringStore.shared.lastError {
+                recurringNotice = error
+            } else if count > 0 {
                 recurringNotice = "已自动记入 \(count) 笔固定账"
                 HapticChoreographer.shared.play(.expenseConfirm)
             } else {
@@ -85,7 +87,7 @@ enum LedgerBook {
         let config = SyncManager.shared.config
         return BuckMeLedgerService.macFundBalanceCents(
             from: rows, remoteBaseCents: config.lastSyncAt == nil ? nil : config.remoteMacFundCents
-        )
+        ) + (config.lastSyncAt == nil ? config.offlineVaultAdjustmentCents ?? 0 : 0)
     }
 
     static func permitsVaultChange(balance: Int64, delta: Int64) -> Bool {
