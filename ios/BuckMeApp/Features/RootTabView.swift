@@ -77,6 +77,25 @@ struct RootTabView: View {
 enum LedgerBook {
     static weak var appContainer: ModelContainer?
 
+    static func periodQuery(_ interval: DateInterval, now: Date = .now) -> FetchDescriptor<BuckMeTransaction> {
+        let start = interval.start, end = interval.end
+        let maximum = LedgerAmount.maximum, minimum: Int64 = 1
+        let filter = #Predicate<BuckMeTransaction> { row in
+            (row.deletedAt == nil && ((row.occurredAt >= start && row.occurredAt < end) || row.occurredAt > now))
+                || row.amountCents < minimum || row.amountCents > maximum
+        }
+        return FetchDescriptor(predicate: filter, sortBy: [SortDescriptor(\.occurredAt, order: .reverse)])
+    }
+
+    static func vaultQuery() -> FetchDescriptor<BuckMeTransaction> {
+        let kinds = ["vault_in", "vault_out"]
+        let zero: Int64 = 0
+        let filter = #Predicate<BuckMeTransaction> { row in
+            kinds.contains(row.typeRaw) || row.syncedVaultContributionCents != zero
+        }
+        return FetchDescriptor(predicate: filter)
+    }
+
     static func monthRows(_ rows: [BuckMeTransaction], containing date: Date, startDay: Int? = nil,
                           now: Date = .now) -> [BuckMeTransaction] {
         let cycle = BillingCycle.interval(containing: date, startDay: startDay ?? SyncManager.shared.config.cycleStartDay)
@@ -129,7 +148,7 @@ enum LedgerBook {
                        in context: ModelContext, sync: Bool = true, id: String = UUID().uuidString) throws {
         guard (1...LedgerAmount.maximum).contains(cents) else { throw LedgerError.invalidAmount }
         if type == .vaultOut || type == .vaultIn {
-            let rows = try context.fetch(FetchDescriptor<BuckMeTransaction>())
+            let rows = try context.fetch(vaultQuery())
             guard permitsVaultChange(balance: vaultBalance(in: rows), delta: type == .vaultIn ? cents : -cents)
             else { throw LedgerError.insufficientVault }
         }

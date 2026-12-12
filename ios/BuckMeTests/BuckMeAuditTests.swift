@@ -5,6 +5,24 @@ import XCTest
 
 final class BuckMeAuditTests: XCTestCase {
     @MainActor
+    func testPeriodQueryKeepsExceptionsAndVaultQueryKeepsPriorCycles() throws {
+        let container = try ModelContainer(for: BuckMeTransaction.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = container.mainContext
+        let now = Date()
+        let past = now.addingTimeInterval(-365 * 86400)
+        for (id, kind, date) in [("past", "expense", past), ("cash", "vault_in", past),
+                                 ("today", "expense", now), ("future", "expense", now.addingTimeInterval(86400)),
+                                 ("invalid", "income", past)] {
+            context.insert(BuckMeTransaction(id: id, typeRaw: kind, amountCents: id == "invalid" ? .max : 50,
+                                             categoryId: kind == "vault_in" ? "vault_transfer" : "food", occurredAt: date))
+        }
+        try context.save()
+        let interval = BillingCycle.interval(containing: now, startDay: 1)
+        XCTAssertEqual(Set(try context.fetch(LedgerBook.periodQuery(interval, now: now)).map(\.id)), ["today", "invalid", "future"])
+        XCTAssertEqual(try context.fetch(LedgerBook.vaultQuery()).map(\.id), ["cash"])
+    }
+
+    @MainActor
     func testReviewAmountsAndAllowedCorrections() {
         let now = Date()
         let invalid = BuckMeTransaction(typeRaw: "expense", amountCents: .max, categoryId: "food", occurredAt: now)

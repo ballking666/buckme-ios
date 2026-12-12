@@ -48,9 +48,7 @@ private struct LedgerPeriodView: View {
     let onBackfillDate: (Date) -> Void
     @Environment(\.modelContext) private var context
     @Query private var transactions: [BuckMeTransaction]
-    @Query(filter: #Predicate<BuckMeTransaction> {
-        $0.typeRaw == "vault_in" || $0.typeRaw == "vault_out" || $0.syncedVaultContributionCents != 0
-    }) private var vaultRows: [BuckMeTransaction]
+    @Query private var vaultRows: [BuckMeTransaction]
     @Query(sort: \BuckMeCategory.sortOrder) private var categories: [BuckMeCategory]
     @ObservedObject private var sync = SyncManager.shared
     @ObservedObject private var privacy = PrivacyManager.shared
@@ -70,13 +68,8 @@ private struct LedgerPeriodView: View {
         _month = month
         self.interval = interval
         self.onBackfillDate = onBackfillDate
-        let start = interval.start, end = interval.end
-        let maximum = LedgerAmount.maximum, now = Date()
-        let filter = #Predicate<BuckMeTransaction> {
-            ($0.deletedAt == nil && (($0.occurredAt >= start && $0.occurredAt < end) || $0.occurredAt > now))
-                || $0.amountCents < 1 || $0.amountCents > maximum
-        }
-        _transactions = Query(filter: filter, sort: \BuckMeTransaction.occurredAt, order: .reverse)
+        _transactions = Query(LedgerBook.periodQuery(interval))
+        _vaultRows = Query(LedgerBook.vaultQuery())
     }
 
     private struct UndoDeletion: Identifiable {
@@ -877,7 +870,7 @@ private struct LedgerEditView: View {
         }
         let contribution = BuckMeTxType.vaultContribution(type: direction, cents: cents, deleted: original.deletedAt != nil)
         if contribution != row.vaultContributionCents {
-            guard let rows = try? context.fetch(FetchDescriptor<BuckMeTransaction>()),
+            guard let rows = try? context.fetch(LedgerBook.vaultQuery()),
                   LedgerBook.permitsVaultChange(balance: LedgerBook.vaultBalance(in: rows),
                                                 delta: contribution - row.vaultContributionCents)
             else { errorMessage = LedgerError.insufficientVault.localizedDescription; return }

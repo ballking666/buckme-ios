@@ -60,7 +60,8 @@ struct BuckMeWidgetSnapshot: Codable, Equatable {
     }
 
     static var hasSharedContainer: Bool { defaults != nil }
-    static var sharedIsPrivate: Bool { (defaults?.object(forKey: hiddenKey) as? Bool) ?? true }
+    static var sharedPrivacy: Bool? { defaults?.object(forKey: hiddenKey) as? Bool }
+    static var sharedIsPrivate: Bool { sharedPrivacy ?? true }
 
     @discardableResult
     static func setSharedPrivacy(_ hidden: Bool) -> Bool {

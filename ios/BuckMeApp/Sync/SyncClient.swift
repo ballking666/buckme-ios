@@ -346,7 +346,7 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         let switching = draft.address != config.baseURLString
         var adjustment = config.offlineVaultAdjustmentCents
         if switching, config.lastSyncAt != nil {
-            let rows = try context.fetch(FetchDescriptor<BuckMeTransaction>())
+            let rows = try context.fetch(LedgerBook.vaultQuery())
             adjustment = try config.vaultAdjustment(for: rows)
         }
         // The old connection and cursor stay live until the new credential has been stored.

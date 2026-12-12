@@ -48,7 +48,7 @@ private struct LedgerWidgetView: View {
     var body: some View {
         Group {
             if entry.snapshot.updatedAt == .distantPast {
-                let hidden = BuckMeWidgetSnapshot.hasSharedContainer && BuckMeWidgetSnapshot.sharedIsPrivate
+                let hidden = BuckMeWidgetSnapshot.sharedPrivacy == true
                 VStack(spacing: 5) {
                     Image(systemName: hidden ? "lock.fill" : "arrow.clockwise")
                     if family != .accessoryCircular {
