@@ -88,6 +88,56 @@ describe("authentication and routing", () => {
 
 describe("sync", () => {
   const v2 = { "X-BuckMe-Protocol": "2" };
+  it("validates sync category directions and allows historical archived categories and joint imports", async () => {
+    for (const category_id of ["unknown", "salary", "vault_transfer"]) {
+      expect((await call("sync/push", { transactions: [{ ...tx, category_id }] })).status).toBe(400);
+    }
+    const archived = { ...cat, is_archived: true };
+    expect((await call("sync/push", { transactions: [{ ...tx, category_id: cat.id }], categories: [archived] })).status).toBe(200);
+    expect((await call("sync/pull")).data.transactions[0].category_id).toBe(cat.id);
+    expect((await call("sync/push", { transactions: [{ ...tx, note_typo: "bad" }] })).status).toBe(400);
+  });
+
+  it("reports a negative balance after offline merges, refuses further direct withdrawals and preserves history", async () => {
+    const deposit = { ...tx, id: "seed", amount_cents: 10000, type: "vault_in", category_id: "vault_transfer" };
+    const out = { ...deposit, amount_cents: 8000, type: "vault_out" };
+    await call("sync/push", { transactions: [deposit] });
+    for (const id of ["a", "b", "b"]) await call("sync/push", { transactions: [{ ...out, id }] });
+    const reply = await call("sync/pull", undefined, v2);
+    expect(reply.data).toMatchObject({ vault_conflict: true, vault: { mac_fund_cents: -6000 } });
+    expect(reply.data.transactions).toHaveLength(3);
+    expect((await call("quick-log", { type: "vault_out", amount_cents: 1 })).status).toBe(409);
+    const topUp = await call("quick-log", { type: "vault_in", amount_cents: 7000 });
+    expect(topUp.data.banner_text).toBe("buckme · 已记 活期 -¥70.00（金库存入）");
+    const result = await call("quick-log", { type: "vault_out", amount_cents: 999 });
+    expect(result.data.banner_text).toBe("buckme · 已记 活期 +¥9.99（金库取出）");
+    expect((await call("sync/pull", undefined, v2)).data).toMatchObject({ vault_conflict: false, vault: { mac_fund_cents: 1 } });
+  });
+
+  it("keeps phone, Vessel, and mirror credentials independent", async () => {
+    env.BUCKME_LEDGER_TOKEN = crypto.randomUUID();
+    env.VESSEL_SYNC_TOKEN = crypto.randomUUID();
+    env.BUCKME_MIRROR_TOKEN = crypto.randomUUID();
+    const phone = { Authorization: "Bearer " + env.BUCKME_LEDGER_TOKEN };
+    const vessel = { Authorization: "Bearer " + env.VESSEL_SYNC_TOKEN };
+    const mirror = { Authorization: "Bearer " + env.BUCKME_MIRROR_TOKEN };
+    expect((await call("sync/pull", undefined, phone)).status).toBe(200);
+    expect((await call("sync/vault-mirror", vault, phone)).status).toBe(403);
+    expect((await call("sync/vault-mirror", vault, mirror)).status).toBe(200);
+    expect((await call("sync/push", { monthly_budget_cents: 2 }, mirror)).status).toBe(403);
+    expect((await call("sync/pull", undefined, vessel)).status).toBe(403);
+    const url = "https://example.test/api/vessel/sync/pull";
+    expect((await worker.fetch(new Request(url, { headers: vessel }), env)).status).toBe(200);
+    expect((await worker.fetch(new Request(url, { headers: phone }), env)).status).toBe(403);
+  });
+
+  it("requires explicit reconciliation when the first mirror overlaps phone history", async () => {
+    const deposit = { ...tx, type: "vault_in", amount_cents: 500, category_id: "vault_transfer" };
+    await call("sync/push", { transactions: [deposit] });
+    expect((await call("sync/vault-mirror", vault)).status).toBe(409);
+    const result = await call("sync/vault-mirror", { ...vault, reconciled_ledger_cents: 0 });
+    expect(result.data.vault.mac_fund_cents).toBe(vault.mac_fund_cents + 500);
+  });
   it("pages a shared revision by ID and delivers edits during paging in the next delta", async () => {
     const rows = ["a", "b", "c", "d", "e"].map(id => ({ ...tx, id }));
     await call("sync/push", { transactions: rows });
@@ -274,7 +324,7 @@ describe("sync", () => {
   });
 
   it("accepts a multi-row import with stable Vessel IDs within D1's bind limit", async () => {
-    const rows = Array.from({ length: 220 }, (_, i) => ({ ...tx, id: "vt-" + i, type: "income", source: "vessel_tutoring" }));
+    const rows = Array.from({ length: 220 }, (_, i) => ({ ...tx, id: "vt-" + i, type: "income", category_id: "tutoring_income", source: "vessel_tutoring" }));
     expect((await call("sync/push", { transactions: [...rows, rows[0]] })).data.accepted_tx_ids).toHaveLength(220);
     expect((await call("sync/pull")).data.transactions).toHaveLength(220);
   });
@@ -292,7 +342,7 @@ describe("sync", () => {
     const out = { ...deposit, id: "second", type: "vault_out", amount_cents: 400 };
     expect((await call("sync/push", { transactions: [deposit, out] })).data.vault.mac_fund_cents).toBe(2100);
     expect((await call("sync/push", { transactions: [{ ...out, deleted_at: updated }] })).data.vault.mac_fund_cents).toBe(2500);
-    expect((await call("sync/vault-mirror", vault)).data.vault).toEqual(vault);
+    expect((await call("sync/vault-mirror", { ...vault, reconciled_ledger_cents: 2500 })).data.vault).toEqual(vault);
     await call("sync/vault-mirror", { ...vault, mac_fund_cents: 1, monthly_budget_cents: 1, updated_at: "2024-01-01T00:00:00Z" });
     expect((await call("sync/pull")).data.vault).toEqual(vault);
     await call("sync/push", { monthly_budget_cents: 310000 });
@@ -314,7 +364,7 @@ describe("sync", () => {
   });
 
   it("keeps a concurrent transfer that the PC had not yet seen when taking its snapshot", async () => {
-    await call("sync/push", { transactions: [{ ...tx, type: "vault_in", amount_cents: 300 }] });
+    await call("sync/push", { transactions: [{ ...tx, type: "vault_in", category_id: "vault_transfer", amount_cents: 300 }] });
     const snapshot = { ...vault, reconciled_ledger_cents: 0 };
     await call("sync/vault-mirror", snapshot);
     expect((await call("sync/pull")).data.vault.mac_fund_cents).toBe(vault.mac_fund_cents + 300);

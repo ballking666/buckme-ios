@@ -7,6 +7,7 @@ export type { BuckMeTxType } from "./parser";
 export interface Env {
   DB: D1Database;
   BUCKME_SYNC_TOKEN?: string;
+  BUCKME_LEDGER_TOKEN?: string;
   BUCKME_QUICK_LOG_TOKEN?: string;
   BUCKME_MIRROR_TOKEN?: string;
   VESSEL_SYNC_TOKEN?: string;
@@ -61,6 +62,7 @@ function list(value: unknown): unknown[] {
 
 function transaction(value: unknown): BuckMeTransactionDTO {
   const row = object(value);
+  checkFields(row, txColumns);
   return {
     id: text(row.id, "id"),
     type: choice(row.type, txTypes, "type"),
@@ -76,6 +78,7 @@ function transaction(value: unknown): BuckMeTransactionDTO {
 
 function category(value: unknown): BuckMeCategoryDTO {
   const row = object(value);
+  checkFields(row, categoryColumns);
   if (typeof row.is_archived !== "boolean") throw new InputError("is_archived 需要布尔值");
   return {
     id: text(row.id, "id"),
@@ -170,7 +173,7 @@ function syncState(row: Fields, versioned = false) {
     updated_at: times.map((time) => time.slice(0, -1)).sort().at(-1) + "Z",
   };
   return { ok: true, server_time: new Date(Number(row.cursor_ms)).toISOString(), vault,
-    ...(versioned ? versionInfo(row) : {}) };
+    ...(versioned ? { ...versionInfo(row), vault_conflict: vault.mac_fund_cents < 0 } : {}) };
 }
 
 async function pull(db: D1Database, query: URLSearchParams, versioned: boolean) {
@@ -230,8 +233,25 @@ async function push(db: D1Database, body: Fields, versioned: boolean, headers: H
     if (body.monthly_budget_cents !== undefined && body.monthly_budget_cents !== head.monthly_budget_cents
       && expectedBudget !== head.budget_updated_at) throw new Conflict("预算已更改，请先核对");
   }
-  const txs = upsertRows(db, "buckme_transactions", list(body.transactions).map(transaction));
-  const cats = upsertRows(db, "buckme_categories", list(body.categories).map(category));
+  const transactions = list(body.transactions).map(transaction);
+  const categories = list(body.categories).map(category);
+  if (transactions.length || categories.length) {
+    const stored = await db.prepare("SELECT id, kind, updated_at FROM buckme_categories")
+      .all<Pick<BuckMeCategoryDTO, "id" | "kind" | "updated_at">>();
+    const catalog = new Map(stored.results.map(row => [row.id, row]));
+    for (const item of categories) {
+      const existing = catalog.get(item.id);
+      if (existing && existing.kind !== item.kind) throw new InputError("已有分类不能更改收支方向");
+      catalog.set(item.id, item);
+    }
+    for (const item of transactions) {
+      // Archived categories must remain valid for historical rows, including tombstones.
+      const expected = item.type.startsWith("vault_") ? "vault" : item.type;
+      if (catalog.get(item.category_id)?.kind !== expected) throw new InputError("流水分类不存在或收支方向不符");
+    }
+  }
+  const txs = upsertRows(db, "buckme_transactions", transactions);
+  const cats = upsertRows(db, "buckme_categories", categories);
   const writes = [advanceClock(db), ...txs, ...cats];
   if (body.monthly_budget_cents !== undefined) {
     const budget = integer(body.monthly_budget_cents, "monthly_budget_cents", 0);
@@ -257,15 +277,23 @@ async function push(db: D1Database, body: Fields, versioned: boolean, headers: H
 }
 
 async function mirrorVault(db: D1Database, body: Fields) {
+  checkFields(body, ["updated_at", "mac_fund_cents", "reconciled_ledger_cents", "tutoring_earned_cents",
+    "tutoring_allocated_cents", "monthly_budget_cents"]);
   const updated = instant(body.updated_at, "updated_at");
   const macFund = integer(body.mac_fund_cents, "mac_fund_cents");
   const reconciled = body.reconciled_ledger_cents === undefined ? null
     : integer(body.reconciled_ledger_cents, "reconciled_ledger_cents");
+  if (reconciled === null) {
+    const ambiguous = await db.prepare(`SELECT id FROM buckme_meta WHERE id = 1
+      AND mirror_updated_at IS NULL AND ${ledgerBalance} <> 0`).first();
+    if (ambiguous) throw new Conflict("首次发布前请提供快照已核对的流水净额 reconciled_ledger_cents");
+  }
   const results = await db.batch<Fields>([
     advanceClock(db),
     // A new PC total already includes reconciled ledger transfers. Replaying it must keep newer phone edits.
     db.prepare(`UPDATE buckme_meta SET mirror_ledger_cents = coalesce(?3,
-        CASE WHEN mirror_updated_at IS NULL OR ?2 = mac_fund_cents + ${ledgerBalance} - mirror_ledger_cents
+        CASE WHEN mirror_updated_at IS NULL THEN 0
+             WHEN ?2 = mac_fund_cents + ${ledgerBalance} - mirror_ledger_cents
              THEN ${ledgerBalance} ELSE mirror_ledger_cents END), mirror_cursor_ms = cursor_ms
       WHERE id = 1 AND (mirror_updated_at IS NULL OR rtrim(?1, 'Z') > rtrim(mirror_updated_at, 'Z')
         OR (?1 = mirror_updated_at AND (?2 <> mac_fund_cents OR (?3 IS NOT NULL AND ?3 <> mirror_ledger_cents))))`)
@@ -367,11 +395,14 @@ async function quickLog(env: Env, body: Fields, limited: boolean) {
   const [, inserted, found] = await db.batch<Fields>([
     advanceClock(db),
     db.prepare(`INSERT INTO buckme_transactions (${txColumns.join(", ")}, changed_ms)
-      VALUES (?, ?, ?, coalesce((SELECT id FROM buckme_categories WHERE id = ? AND kind = ? AND is_archived = 0), ?),
-        ?, ?, ?, ?, NULL, ${clockValue}) ON CONFLICT(id) DO NOTHING RETURNING id`)
+      SELECT ?, ?, ?, coalesce((SELECT id FROM buckme_categories WHERE id = ? AND kind = ? AND is_archived = 0), ?),
+        ?, ?, ?, ?, NULL, ${clockValue}
+      WHERE ?2 <> 'vault_out' OR (SELECT mac_fund_cents FROM (${readState})) >= ?3
+      ON CONFLICT(id) DO NOTHING RETURNING id`)
       .bind(id, type, amount, suggestedCategory, kind, cat, note, source, occurredAt, now),
     stored,
   ]);
+  if (!found.results.length) throw new Conflict("金库余额不足，请先核对存取记录");
   if (limited && !inserted.results.length) return json({ ok: true, id, duplicate: true });
   return quickLogResponse(found.results[0]);
 }
@@ -413,13 +444,15 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const owner = authorized(request, env.BUCKME_SYNC_TOKEN);
+    const ledger = !owner && authorized(request, env.BUCKME_LEDGER_TOKEN);
     const quick = !owner && authorized(request, env.BUCKME_QUICK_LOG_TOKEN);
     const mirror = !owner && authorized(request, env.BUCKME_MIRROR_TOKEN);
     const vessel = !owner && authorized(request, env.VESSEL_SYNC_TOKEN);
-    if (!owner && !quick && !mirror && !vessel) {
+    if (!owner && !ledger && !quick && !mirror && !vessel) {
       return json({ ok: false, error: "请检查同步口令" }, 401, { "WWW-Authenticate": "Bearer" });
     }
     if (!owner && !(quick && url.pathname === "/api/buckme/quick-log")
+      && !(ledger && ["/api/buckme/health", "/api/buckme/sync/pull", "/api/buckme/sync/push"].includes(url.pathname))
       && !(mirror && url.pathname === "/api/buckme/sync/vault-mirror")
       && !(vessel && url.pathname.startsWith("/api/vessel/"))) {
       return json({ ok: false, error: "此令牌无权使用该功能" }, 403);
