@@ -29,35 +29,50 @@ struct SyncSettingsView: View {
     @ObservedObject private var sync = SyncManager.shared
     @State private var address = ""
     @State private var token = ""
-    @State private var editedToken = false
+    @State private var tested: SyncConnection?
+    @State private var confirming = false
+    @State private var runAfterSave = false
+    @State private var initialized = false
+    @State private var uploadCount = 0
     @State private var testing = false
     @State private var connectionMessage: String?
 
     var body: some View {
         Form {
             Section {
-                TextField("服务器地址", text: $address).keyboardType(.URL)
+                TextField("服务器地址", text: Binding(get: { address }, set: { value in
+                    let target = SyncConnection(address: value).address
+                    if target != draft.address {
+                        token = target == sync.config.baseURLString ? sync.loadToken() : ""
+                    }
+                    address = value
+                    tested = nil
+                    connectionMessage = nil
+                })).keyboardType(.URL)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
-                SecureField("访问令牌", text: Binding(get: { token }, set: { token = $0; editedToken = true }))
+                SecureField("访问令牌", text: Binding(get: { token }, set: { token = $0; tested = nil; connectionMessage = nil }))
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("保存同步设置") { _ = saveConnection() }
+                Button(draft.address.isEmpty ? "关闭同步" : "保存同步设置") { prepareSave(syncNow: false) }
+                    .disabled(testing || sync.isSyncing || (draft.address.isEmpty && sync.config.baseURLString.isEmpty))
             } footer: {
-                Text("可填 Cloudflare 云端地址，或同一网络下的电脑局域网地址。令牌保存在本机钥匙串。")
+                Text("测试只检查连接，不保存设置或上传账本。更换服务器需重新输入令牌并通过测试。留空地址可关闭同步。")
+                if draft.address.lowercased().hasPrefix("http:") {
+                    Text("HTTP 会明文传输令牌和账本，仅在可信局域网使用。").foregroundStyle(.red)
+                }
             }
             Section {
-                LabeledContent("连接状态") {
+                LabeledContent("已保存的连接") {
                     HStack(spacing: 6) {
-                        Circle().fill(testing ? BuckMeTheme.purple : sync.connectionColor).frame(width: 7, height: 7)
-                        Text(testing ? "测试中" : sync.connectionTitle)
+                        Circle().fill(sync.connectionColor).frame(width: 7, height: 7)
+                        Text(sync.connectionTitle)
                     }
                 }
+                if !sync.config.baseURLString.isEmpty { Text(sync.config.baseURLString).font(.footnote) }
                 LabeledContent("上次同步", value: lastSync)
                 Button(testing ? "正在测试…" : "测试连接") { Task { await testConnection() } }
                     .disabled(!canConnect)
                 Button(sync.isSyncing ? "正在同步…" : "立即同步") {
-                    guard saveConnection() else { return }
-                    connectionMessage = nil
-                    Task { await LedgerBook.syncIfConfigured(in: context) }
+                    prepareSave(syncNow: true)
                 }
                 .disabled(!canConnect)
             } footer: {
@@ -70,7 +85,19 @@ struct SyncSettingsView: View {
         .scrollDismissesKeyboard(.interactively)
         .scrollContentBackground(.hidden).background(BuckMeTheme.canvas)
         .navigationTitle("云端与电脑同步").navigationBarTitleDisplayMode(.inline)
+        .alert(draft.address.isEmpty ? "关闭同步？" : "启用此连接并允许上传？", isPresented: $confirming) {
+            Button("取消", role: .cancel) {}
+            Button(draft.address.isEmpty ? "关闭同步" : "确认启用") { saveConnection() }
+        } message: {
+            if draft.address.isEmpty {
+                Text("保留本机账本并移除当前连接的令牌。服务器上的数据不会被删除。")
+            } else {
+                Text("目标为 \(draft.address)。启用后可自动同步本机 \(uploadCount) 条记录，包括备注、已删除记录、分类和待同步预算。请确认这是你的账本。")
+            }
+        }
         .onAppear {
+            guard !initialized else { return }
+            initialized = true
             address = sync.config.baseURLString
             token = sync.loadToken()
         }
@@ -80,13 +107,21 @@ struct SyncSettingsView: View {
         !testing && !sync.isSyncing && !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private var draft: SyncConnection { SyncConnection(address: address, token: token) }
+
     private func testConnection() async {
-        guard canConnect, saveConnection() else { return }
+        guard canConnect else { return }
+        let candidate = draft
+        tested = nil
         testing = true
         defer { testing = false }
-        switch await sync.testConnection() {
-        case let .success(message): connectionMessage = message
-        case let .failure(failure): connectionMessage = failure.localizedDescription
+        do {
+            let message = try await sync.testConnection(candidate)
+            guard draft == candidate, !Task.isCancelled else { return }
+            tested = candidate
+            connectionMessage = message
+        } catch {
+            if draft == candidate { connectionMessage = error.localizedDescription }
         }
     }
 
@@ -98,36 +133,31 @@ struct SyncSettingsView: View {
         return date.formatted(.dateTime.year().month().day().hour().minute().locale(Locale(identifier: "zh_CN")))
     }
 
-    private func saveConnection() -> Bool {
-        var url = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        while url.hasSuffix("/") { url.removeLast() }
-        if !url.isEmpty {
-            guard let parts = URLComponents(string: url), let scheme = parts.scheme?.lowercased(),
-                  ["https", "http"].contains(scheme), let host = parts.host, !host.isEmpty,
-                  parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else {
-                connectionMessage = "地址要写全，开头用 https:// 或 http://"
-                return false
-            }
+    private func prepareSave(syncNow: Bool) {
+        guard !testing && !sync.isSyncing else { return }
+        runAfterSave = syncNow
+        if draft.address == sync.config.baseURLString && draft.token == sync.loadToken() {
+            saveConnection()
+            return
         }
-        if url != sync.config.baseURLString {
-            sync.saveBaseURL(url)
-            guard sync.config.baseURLString == url else {
-                connectionMessage = sync.lastStatusMessage
-                return false
-            }
-            if !editedToken { token = sync.loadToken() }
+        guard draft.address.isEmpty || tested == draft else {
+            connectionMessage = "请先测试这个地址和令牌，正式连接尚未更改。"
+            return
         }
-        let credential = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if credential != sync.loadToken() {
-            sync.saveToken(credential)
-            guard sync.loadToken() == credential else {
-                connectionMessage = "访问令牌没存进钥匙串，请解锁后再试"
-                return false
-            }
-        }
-        editedToken = false
-        address = url
-        connectionMessage = url.isEmpty ? "已关闭双端同步" : "同步设置已保存"
-        return true
+        do {
+            uploadCount = try context.fetchCount(FetchDescriptor<BuckMeTransaction>())
+            confirming = true
+        } catch { connectionMessage = "账本暂时不可用，请稍后再试。" }
+    }
+
+    private func saveConnection() {
+        do {
+            try sync.saveConnection(draft)
+            address = sync.config.baseURLString
+            token = sync.loadToken()
+            tested = nil
+            connectionMessage = nil
+            if runAfterSave { Task { await LedgerBook.syncIfConfigured(in: context) } }
+        } catch { connectionMessage = error.localizedDescription }
     }
 }

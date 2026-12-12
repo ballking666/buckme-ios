@@ -4,6 +4,65 @@ import XCTest
 @testable import BuckMeApp
 
 final class BuckMeAuditTests: XCTestCase {
+    @MainActor
+    func testDraftProbeDoesNotChangeCredentialsLedgerOrCursor() async throws {
+        let suite = "buckme.audit." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var probes = [URLRequest]()
+        var writes = 0
+        var status = 401
+        let manager = SyncManager(defaults: defaults, readToken: { account in
+            XCTAssertEqual(account, "https://a.example")
+            return "saved-A"
+        }, writeToken: { _, _ in
+            writes += 1
+            throw KeychainStore.KeychainFailure()
+        }, transport: { request in
+            probes.append(request)
+            if status == 0 { throw CancellationError() }
+            let reply = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"ok":true,"gemini_configured":true}"#.utf8), reply)
+        })
+        let cursor = "2026-12-01T00:00:00.000Z"
+        manager.config = SyncConfig(baseURLString: "https://a.example", lastSyncAt: cursor, remoteMacFundCents: 1234)
+        let draft = SyncConnection(address: " https://b.example/ ", token: "draft-B")
+        for code in [401, 0, 200] {
+            status = code
+            do {
+                let result = try await manager.testConnection(draft)
+                XCTAssertEqual(code, 200)
+                XCTAssertTrue(result.contains("已配置"))
+            } catch { XCTAssertNotEqual(code, 200) }
+            XCTAssertEqual(manager.config.baseURLString, "https://a.example")
+            XCTAssertEqual(manager.loadToken(), "saved-A")
+            XCTAssertEqual(manager.config.lastSyncAt, cursor)
+            XCTAssertEqual(manager.config.remoteMacFundCents, 1234)
+            XCTAssertEqual(writes, 0)
+        }
+        XCTAssertEqual(probes.count, 3)
+        for request in probes {
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertNil(request.httpBody)
+            XCTAssertEqual(request.url?.absoluteString, "https://b.example/api/buckme/health")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer draft-B")
+        }
+        XCTAssertThrowsError(try manager.saveConnection(draft))
+        XCTAssertEqual(writes, 1)
+        XCTAssertEqual(manager.config.baseURLString, "https://a.example")
+        XCTAssertEqual(manager.config.lastSyncAt, cursor)
+        XCTAssertEqual(manager.loadToken(), "saved-A")
+    }
+
+    func testConnectionRejectsPublicHTTPAndEmbeddedCredentials() {
+        XCTAssertNotNil(SyncConnection(address: "http://192.168.1.2:3000").url)
+        XCTAssertNotNil(SyncConnection(address: "https://ledger.example/base/").url)
+        for url in ["http://ledger.example", "http://10.0.1.2.example", "https://me@example.org",
+                    "https://ledger.example?token=bad", "ftp://ledger.example"] {
+            XCTAssertNil(SyncConnection(address: url).url, url)
+        }
+    }
+
     private struct Receipt: Decodable {
         let id: String
         let scenario: String

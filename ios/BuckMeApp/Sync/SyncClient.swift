@@ -207,12 +207,38 @@ private struct PullReply: Decodable {
     let vault: VaultSummary
 }
 
+struct SyncConnection: Equatable {
+    var address: String
+    var token: String
+
+    init(address: String = "", token: String = "") {
+        self.address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        while self.address.hasSuffix("/") { self.address.removeLast() }
+        self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var url: URL? {
+        guard let parts = URLComponents(string: address), let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else { return nil }
+        switch parts.scheme?.lowercased() {
+        case "https": return parts.url
+        case "http":
+            let octets = host.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
+            let lan = octets.count == 4 && host == octets.map { String($0) }.joined(separator: ".")
+                && (octets[0] == 10 || octets[0] == 127 || (octets[0] == 192 && octets[1] == 168)
+                    || (octets[0] == 172 && (16...31).contains(octets[1])))
+            return lan || host == "localhost" || host.hasSuffix(".local") || host == "[::1]" ? parts.url : nil
+        default: return nil
+        }
+    }
+}
+
 private enum SyncFailure: LocalizedError {
     case address, credentialsChanged, unauthorized, offline, timeout, connection, server(Int), response
 
     var errorDescription: String? {
         switch self {
-        case .address: return "请先填写服务器地址。"
+        case .address: return "请填写完整的 HTTPS 地址。HTTP 仅支持本机、局域网 IPv4 或 .local 地址。"
         case .credentialsChanged: return "连接设置已更改，请重新同步。"
         case .unauthorized: return "访问令牌无效，请核对后重试。"
         case .offline: return "当前无网络，记录已保存在本机。"
@@ -237,7 +263,7 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
     static let shared = SyncManager()
     @Published var config: SyncConfig {
         didSet {
-            if let bytes = try? JSONEncoder().encode(config) { UserDefaults.standard.set(bytes, forKey: Self.configKey) }
+            if let bytes = try? JSONEncoder().encode(config) { defaults.set(bytes, forKey: Self.configKey) }
         }
     }
     @Published var isSyncing = false
@@ -245,63 +271,57 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
     @Published private(set) var lastConnectionSucceeded: Bool?
 
     private static let configKey = "buckme.sync.config"
-    private let session: URLSession
+    private let defaults: UserDefaults
+    private let readToken: (String) throws -> String
+    private let writeToken: (String, String) throws -> Void
+    private let send: (URLRequest) async throws -> (Data, URLResponse)
     private var connectionVersion = 0
     private var activeSync: Task<Bool, Never>?
     private var syncAgain = false
     private var account: String { config.baseURLString.isEmpty ? "unconfigured" : config.baseURLString }
 
-    private init() {
-        let bytes = UserDefaults.standard.data(forKey: Self.configKey)
+    init(defaults: UserDefaults = .standard,
+         readToken: @escaping (String) throws -> String = KeychainStore.read(account:),
+         writeToken: @escaping (String, String) throws -> Void = KeychainStore.write(_:account:),
+         transport: ((URLRequest) async throws -> (Data, URLResponse))? = nil) {
+        self.defaults = defaults
+        self.readToken = readToken
+        self.writeToken = writeToken
+        let bytes = defaults.data(forKey: Self.configKey)
         config = bytes.flatMap { try? JSONDecoder().decode(SyncConfig.self, from: $0) } ?? SyncConfig()
-        let settings = URLSessionConfiguration.ephemeral
-        settings.requestCachePolicy = .reloadIgnoringLocalCacheData
-        settings.httpShouldSetCookies = false
-        settings.timeoutIntervalForRequest = 20
-        session = URLSession(configuration: settings, delegate: SameOriginRedirects(), delegateQueue: nil)
+        if let transport {
+            send = transport
+        } else {
+            let settings = URLSessionConfiguration.ephemeral
+            settings.requestCachePolicy = .reloadIgnoringLocalCacheData
+            settings.httpShouldSetCookies = false
+            settings.timeoutIntervalForRequest = 20
+            let session = URLSession(configuration: settings, delegate: SameOriginRedirects(), delegateQueue: nil)
+            send = { try await session.data(for: $0) }
+        }
         if config.lastSyncAt != nil { lastConnectionSucceeded = true }
     }
 
-    func saveToken(_ token: String) {
-        do {
-            try KeychainStore.write(token.trimmingCharacters(in: .whitespacesAndNewlines), account: account)
-            connectionVersion += 1
-            lastConnectionSucceeded = nil
-        } catch { lastStatusMessage = error.localizedDescription }
-    }
+    func loadToken() -> String { config.baseURLString.isEmpty ? "" : (try? readToken(account)) ?? "" }
 
-    func loadToken() -> String { (try? KeychainStore.read(account: account)) ?? "" }
-
-    func saveBaseURL(_ url: String) {
-        var address = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        while address.hasSuffix("/") { address.removeLast() }
-        guard address != config.baseURLString else { return }
-        guard address.isEmpty || Self.baseURL(address) != nil else {
-            lastStatusMessage = SyncFailure.address.localizedDescription
-            return
-        }
-        if config.baseURLString.isEmpty, !address.isEmpty {
-            do {
-                let staged = try KeychainStore.read(account: account)
-                if !staged.isEmpty {
-                    try KeychainStore.write(staged, account: address)
-                    try KeychainStore.write("", account: account)
-                }
-            } catch {
-                lastStatusMessage = error.localizedDescription
-                return
-            }
+    func saveConnection(_ draft: SyncConnection) throws {
+        guard !isSyncing else { throw SyncFailure.credentialsChanged }
+        guard draft.address.isEmpty || draft.url != nil else { throw SyncFailure.address }
+        let switching = draft.address != config.baseURLString
+        // The old connection and cursor stay live until the new credential has been stored.
+        if !draft.address.isEmpty {
+            if !switching, try readToken(account) == draft.token { return }
+            try writeToken(draft.token, draft.address)
+        } else if switching {
+            try writeToken("", account)
         }
         connectionVersion += 1
         lastConnectionSucceeded = nil
-        var next = SyncConfig()
-        next.baseURLString = address
-        next.monthlyBudgetCents = config.monthlyBudgetCents
-        next.cycleStartDay = config.cycleStartDay
-        next.pendingBudgetCents = config.pendingBudgetCents
-        next.vaultGoalCents = config.vaultGoalCents
-        next.vaultGoalName = config.vaultGoalName
-        config = next
+        lastStatusMessage = draft.address.isEmpty ? "已关闭双端同步" : "同步设置已保存"
+        guard switching else { return }
+        config = SyncConfig(baseURLString: draft.address, monthlyBudgetCents: config.monthlyBudgetCents,
+                            pendingBudgetCents: config.pendingBudgetCents, vaultGoalCents: config.vaultGoalCents,
+                            vaultGoalName: config.vaultGoalName, cycleStartDay: config.cycleStartDay)
     }
 
     func saveCycleStartDay(_ day: Int) {
@@ -345,15 +365,8 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
             vaultGoalCents: config.vaultGoalCents, vaultGoalName: config.vaultGoalName, cycleStartDay: config.cycleStartDay, mood: mood)
     }
 
-    private static func baseURL(_ text: String) -> URL? {
-        guard let parts = URLComponents(string: text), ["https", "http"].contains(parts.scheme?.lowercased() ?? ""),
-              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
-              parts.query == nil, parts.fragment == nil else { return nil }
-        return parts.url
-    }
-
     private func request(_ action: String, base: URL, token: String, since: String? = nil, body: Data? = nil) async throws -> Data {
-        let url = base.appendingPathComponent("api/buckme/sync").appendingPathComponent(action)
+        let url = base.appendingPathComponent("api/buckme").appendingPathComponent(action == "health" ? action : "sync/" + action)
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw SyncFailure.address }
         if let since { parts.queryItems = [URLQueryItem(name: "since", value: since)] }
         guard let endpoint = parts.url else { throw SyncFailure.address }
@@ -367,7 +380,7 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         }
         let data: Data
         let response: URLResponse
-        do { (data, response) = try await session.data(for: request) }
+        do { (data, response) = try await send(request) }
         catch let error as URLError {
             switch error.code {
             case .notConnectedToInternet: throw SyncFailure.offline
@@ -381,19 +394,23 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         return data
     }
 
-    func testConnection() async -> Result<String, Error> {
-        let version = connectionVersion
+    func testConnection(_ draft: SyncConnection) async throws -> String {
+        guard let base = draft.url else { throw SyncFailure.address }
+        struct Health: Decodable {
+            let ok: Bool
+            let geminiConfigured: Bool?
+        }
         do {
-            guard let base = Self.baseURL(config.baseURLString) else { throw SyncFailure.address }
-            let data = try await request("pull", base: base, token: KeychainStore.read(account: account), since: config.lastSyncAt)
-            guard version == connectionVersion else { throw SyncFailure.credentialsChanged }
-            let reply = try SyncWire.decode(PullReply.self, from: data)
-            guard reply.ok, SyncWire.date(reply.serverTime) != nil else { throw SyncFailure.response }
-            lastConnectionSucceeded = true
-            return .success("连接正常。")
-        } catch {
-            if version == connectionVersion { lastConnectionSucceeded = false }
-            return .failure(error is DecodingError ? SyncFailure.response : error)
+            let data = try await request("health", base: base, token: draft.token)
+            guard let reply = try? SyncWire.decode(Health.self, from: data), reply.ok else { throw SyncFailure.response }
+            let ai = reply.geminiConfigured.map { $0 ? "已配置" : "未配置" } ?? "状态未知"
+            return "测试通过，服务器 Gemini \(ai)。尚未更改设置。"
+        } catch SyncFailure.server(404) {
+            // Older desktop servers may only expose pull and push.
+            let data = try await request("pull", base: base, token: draft.token, since: SyncWire.timestamp(.now))
+            guard let reply = try? SyncWire.decode(PullReply.self, from: data),
+                  reply.ok, SyncWire.date(reply.serverTime) != nil else { throw SyncFailure.response }
+            return "测试通过，旧版服务未提供 Gemini 状态。尚未更改设置。"
         }
     }
 
@@ -429,8 +446,8 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
     }
 
     private func syncOnce(context: ModelContext) async throws -> Bool {
-        guard let base = Self.baseURL(config.baseURLString) else { throw SyncFailure.address }
-        let token = try KeychainStore.read(account: account)
+        guard let base = SyncConnection(address: config.baseURLString).url else { throw SyncFailure.address }
+        let token = try readToken(account)
         let version = connectionVersion
         var cursor = config.lastSyncAt
         let budget = config.pendingBudgetCents
