@@ -281,11 +281,30 @@ async function push(db: D1Database, body: Fields, versioned: boolean, headers: H
   };
 }
 
-async function mirrorVault(db: D1Database, body: Fields) {
-  checkFields(body, ["updated_at", "mac_fund_cents", "reconciled_ledger_cents", "tutoring_earned_cents",
-    "tutoring_allocated_cents", "monthly_budget_cents"]);
+async function mirrorVault(db: D1Database, body: Fields, versioned: boolean) {
+  const fields = ["updated_at", "mac_fund_cents", "reconciled_ledger_cents", "tutoring_earned_cents", "tutoring_allocated_cents"];
+  checkFields(body, versioned ? fields : [...fields, "monthly_budget_cents"]);
   const updated = instant(body.updated_at, "updated_at");
   const macFund = integer(body.mac_fund_cents, "mac_fund_cents");
+  const earned = integer(body.tutoring_earned_cents, "tutoring_earned_cents", 0);
+  const allocated = integer(body.tutoring_allocated_cents, "tutoring_allocated_cents", 0);
+  if (versioned) {
+    const reconciled = integer(body.reconciled_ledger_cents, "reconciled_ledger_cents");
+    const [, applied, state] = await db.batch<Fields>([
+      advanceClock(db),
+      db.prepare(`UPDATE buckme_meta SET mac_fund_cents = ?1, mirror_ledger_cents = ?2,
+          tutoring_earned_cents = ?3, tutoring_allocated_cents = ?4, mirror_updated_at = ?5,
+          mirror_cursor_ms = CASE WHEN mirror_updated_at = ?5 THEN mirror_cursor_ms ELSE cursor_ms END
+        WHERE id = 1 AND (mirror_updated_at IS NULL OR rtrim(?5, 'Z') > rtrim(mirror_updated_at, 'Z')
+          OR (mirror_updated_at = ?5 AND mac_fund_cents = ?1 AND mirror_ledger_cents = ?2
+            AND tutoring_earned_cents = ?3 AND tutoring_allocated_cents = ?4))
+        RETURNING id`).bind(macFund, reconciled, earned, allocated, updated),
+      db.prepare(readState),
+    ]);
+    if (!applied.results.length) throw new Conflict("金库快照已过期或同一时刻的内容不一致，请重新核对");
+    return syncState(state.results[0], true);
+  }
+  // Compatibility only for the original all-in-one owner token and v1 PC clients.
   const reconciled = body.reconciled_ledger_cents === undefined ? null
     : integer(body.reconciled_ledger_cents, "reconciled_ledger_cents");
   if (reconciled === null) {
@@ -306,8 +325,7 @@ async function mirrorVault(db: D1Database, body: Fields) {
     db.prepare(`UPDATE buckme_meta SET mac_fund_cents = ?, tutoring_earned_cents = ?,
       tutoring_allocated_cents = ?, mirror_updated_at = ? WHERE id = 1
       AND (mirror_updated_at IS NULL OR rtrim(?, 'Z') >= rtrim(mirror_updated_at, 'Z'))`)
-      .bind(macFund, integer(body.tutoring_earned_cents, "tutoring_earned_cents", 0),
-        integer(body.tutoring_allocated_cents, "tutoring_allocated_cents", 0), updated, updated),
+      .bind(macFund, earned, allocated, updated, updated),
     db.prepare(`UPDATE buckme_meta SET monthly_budget_cents = ?, budget_updated_at = ? WHERE id = 1
       AND rtrim(?, 'Z') >= rtrim(budget_updated_at, 'Z')`).bind(integer(body.monthly_budget_cents, "monthly_budget_cents", 0), updated, updated),
     db.prepare(readState),
@@ -478,7 +496,7 @@ export default {
       const body = object(await request.json().catch(() => { throw new InputError("请求正文需要有效的 JSON"); }));
       if (url.pathname === "/api/vessel/sync/push") return json(await vesselPush(env.DB, body));
       if (url.pathname === "/api/buckme/sync/push") return json(await push(env.DB, body, versioned, request.headers));
-      if (url.pathname === "/api/buckme/sync/vault-mirror") return json(await mirrorVault(env.DB, body));
+      if (url.pathname === "/api/buckme/sync/vault-mirror") return json(await mirrorVault(env.DB, body, versioned || mirror));
       return await quickLog(env, body, quick);
     } catch (error) {
       if (error instanceof Conflict) return json({ ok: false, error: error.message }, 409);

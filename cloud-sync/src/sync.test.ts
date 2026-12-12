@@ -142,7 +142,9 @@ describe("sync", () => {
     const mirror = { Authorization: "Bearer " + env.BUCKME_MIRROR_TOKEN };
     expect((await call("sync/pull", undefined, phone)).status).toBe(200);
     expect((await call("sync/vault-mirror", vault, phone)).status).toBe(403);
-    expect((await call("sync/vault-mirror", vault, mirror)).status).toBe(200);
+    const { monthly_budget_cents: _, ...totals } = vault;
+    expect((await call("sync/vault-mirror", vault, mirror)).status).toBe(400);
+    expect((await call("sync/vault-mirror", { ...totals, reconciled_ledger_cents: 0 }, mirror)).status).toBe(200);
     expect((await call("sync/push", { monthly_budget_cents: 2 }, mirror)).status).toBe(403);
     expect((await call("sync/pull", undefined, vessel)).status).toBe(403);
     const url = "https://example.test/api/vessel/sync/pull";
@@ -156,6 +158,23 @@ describe("sync", () => {
     expect((await call("sync/vault-mirror", vault)).status).toBe(409);
     const result = await call("sync/vault-mirror", { ...vault, reconciled_ledger_cents: 0 });
     expect(result.data.vault.mac_fund_cents).toBe(vault.mac_fund_cents + 500);
+  });
+
+  it("keeps budgets independent from v2 PC snapshots and refuses conflicting replays", async () => {
+    const { monthly_budget_cents: _, ...totals } = vault;
+    const snapshot = { ...totals, reconciled_ledger_cents: 0 };
+    const send = (body: object) => call("sync/vault-mirror", body, v2);
+    expect((await send(totals)).status).toBe(400);
+    expect((await send({ ...snapshot, monthly_budget_cents: 1 })).status).toBe(400);
+    const a = await send(snapshot);
+    expect(a.status).toBe(200);
+    expect(a.data.vault.monthly_budget_cents).toBe(300000);
+    expect((await send(snapshot)).data.vault).toEqual(a.data.vault);
+    expect((await send({ ...snapshot, mac_fund_cents: 0 })).status).toBe(409);
+    expect((await send({ ...snapshot, updated_at: "2020-01-01T00:00:00Z" })).status).toBe(409);
+    expect((await call("sync/pull")).data.vault).toEqual(a.data.vault);
+    const b = { ...snapshot, mac_fund_cents: 100, updated_at: "2025-01-01T00:00:00Z" };
+    expect((await send(b)).data.vault.mac_fund_cents).toBe(100);
   });
   it("pages a shared revision by ID and delivers edits during paging in the next delta", async () => {
     const rows = ["a", "b", "c", "d", "e"].map(id => ({ ...tx, id }));
