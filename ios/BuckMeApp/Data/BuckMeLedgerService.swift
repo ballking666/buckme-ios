@@ -360,8 +360,23 @@ extension BuckMeLedgerService {
     }()
 
     private static func primaryAmount(in text: String, refund: Bool) -> (cents: Int64?, hasPlus: Bool) {
-        let payment = excludedFields.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
+        var payment = excludedFields.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
                                                               withTemplate: "\n")
+        let formal = #"[零壹贰叁肆伍陆柒捌玖拾佰仟万]+[元圆][整正]"#
+        if let match = payment.range(of: formal, options: .regularExpression) {
+            let prefix = String(payment[..<match.lowerBound])
+            let value = String(payment[match].dropLast(2))
+            guard payment.range(of: #"[0-9]"#, options: .regularExpression) == nil,
+                  String(payment[match.upperBound...]).range(of: formal, options: .regularExpression) == nil,
+                  prefix.range(of: #"(?:实付|交易金额|付款金额|收款金额|退款到账|退款金额|支付金额)\s*:?\s*$"#, options: .regularExpression) != nil,
+                  value.range(of: #"^(?:[壹贰叁肆伍陆柒捌玖]?拾[壹贰叁肆伍陆柒捌玖]?|[壹贰叁肆伍陆柒捌玖])$"#, options: .regularExpression) != nil
+            else { return (nil, false) }
+            let digits = Array("零壹贰叁肆伍陆柒捌玖")
+            let parts = value.split(separator: "拾", omittingEmptySubsequences: false)
+            let ones = digits.firstIndex(of: parts.last?.first ?? "零") ?? 0
+            let tens = parts.count == 2 ? digits.firstIndex(of: parts[0].first ?? "壹") ?? 0 : 0
+            payment.replaceSubrange(match, with: "\(tens * 10 + ones)元")
+        }
         let range = NSRange(payment.startIndex..., in: payment)
         let hasOriginal = text.range(of: #"原(?:订单|支付|交易|实付)|实付|支付成功|订单金额"#, options: .regularExpression) != nil
         let patterns = refund && hasOriginal ? amountPatterns.prefix(1) : amountPatterns.dropFirst(refund ? 0 : 1)
@@ -387,6 +402,7 @@ extension BuckMeLedgerService {
         let failed = #"(?:支付|付款|交易|订单|扣款|收款|退款|转账)(?:状态)?:?(?:已)?(?:失败|取消|关闭|撤销|处理中|待确认|未成功)|(?:已|状态:)(?:取消|关闭|撤销|失败)|待(?:支付|付款|收款|入账)|等待(?:支付|付款|收款)|未(?:支付|付款|到账)|退款中|申请退款|退款申请|审核中"#
         let otherCurrency = #"(?i)(?<![a-z])(?:USD|HKD|JPY|EUR|GBP|SGD|AUD|CAD|TWD|KRW|THB|MYR|INR|CHF|NZD|PHP|IDR|VND|MOP)(?![a-z])|[$€£₩₹฿]|美元|美金|港[元币]|日[元圆]|欧元|英镑|新台币|新加坡元|新币|新加坡币|韩元|泰铢|澳元|加元|马币|令吉"#
         let unsupported = text.filter { !$0.isWhitespace }.range(of: failed, options: .regularExpression) != nil
+            || text.range(of: #"(?i)\b(?:failed|declined|cancelled|canceled|pending|reversed|unpaid|unsuccessful|processing)\b"#, options: .regularExpression) != nil
             || text.range(of: otherCurrency, options: .regularExpression) != nil
         let refund = text.range(of: "退款成功|已退款|退款到账|原路退回|退款金额", options: .regularExpression) != nil
         let amount = primaryAmount(in: text, refund: refund)

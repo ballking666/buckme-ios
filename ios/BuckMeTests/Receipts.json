@@ -318,5 +318,101 @@
     "type": "expense",
     "cents": 4200,
     "category": "coffee"
+  },
+  {
+    "id": "41",
+    "scenario": "人民币大写",
+    "raw": "支付成功\n实付捌元整",
+    "type": "expense",
+    "cents": 800,
+    "category": null
+  },
+  {
+    "id": "42",
+    "scenario": "大写退款",
+    "raw": "退款到账 捌元整",
+    "type": "income",
+    "cents": 800,
+    "category": "refund"
+  },
+  {
+    "id": "43",
+    "scenario": "大写两位",
+    "raw": "交易金额：贰拾叁圆整",
+    "type": "expense",
+    "cents": 2300,
+    "category": null
+  },
+  {
+    "id": "44",
+    "scenario": "不同大写实付",
+    "raw": "实付捌元整\n实付柒元整",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "45",
+    "scenario": "大写与数字矛盾",
+    "raw": "实付捌元整\n¥88.00",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "46",
+    "scenario": "英文失败",
+    "raw": "Payment failed ¥36.00",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "47",
+    "scenario": "英文取消",
+    "raw": "Cancelled transaction ¥21.00",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "48",
+    "scenario": "英文退款待处理",
+    "raw": "Refund pending ¥90",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "49",
+    "scenario": "等待转账收款",
+    "raw": "对方待收款 ¥9.00",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "50",
+    "scenario": "退款与原始订单",
+    "raw": "已退款 订单金额 ¥888\n退款金额 ¥8.88",
+    "type": "income",
+    "cents": 888,
+    "category": "refund"
+  },
+  {
+    "id": "51",
+    "scenario": "两个实付",
+    "raw": "实付 18.00\n实付 28.00",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "52",
+    "scenario": "多币种",
+    "raw": "实付 CNY9.00 / USD1.28",
+    "type": "review",
+    "cents": null,
+    "category": null
   }
 ]

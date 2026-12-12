@@ -37,11 +37,23 @@ const amountPatterns = [
 ];
 
 function unsupportedReceipt(text: string): boolean {
+  if (/\b(?:failed|declined|cancelled|canceled|pending|reversed|unpaid|unsuccessful|processing)\b/i.test(text)) return true;
   return /(?:支付|付款|交易|订单|扣款|收款|退款|转账)(?:状态)?[:：]?(?:已)?(?:失败|取消|关闭|撤销|处理中|待确认|未成功)|(?:已|状态:)(?:取消|关闭|撤销|失败)|待(?:支付|付款|收款|入账)|等待(?:支付|付款|收款)|未(?:支付|付款|到账)|退款中|申请退款|退款申请|审核中/.test(text.replace(/\s/g, ""))
     || /(?<![a-z])(?:USD|HKD|JPY|EUR|GBP|SGD|AUD|CAD|TWD|KRW|THB|MYR|INR|CHF|NZD|PHP|IDR|VND|MOP)(?![a-z])|[$€£₩₹฿]|美元|美金|港[元币]|日[元圆]|欧元|英镑|新台币|新加坡元|新币|新加坡币|韩元|泰铢|澳元|加元|马币|令吉/i.test(text);
 }
 
 function receiptAmount(text: string, isRefund: boolean) {
+  const written = [...text.matchAll(/[零壹贰叁肆伍陆柒捌玖拾佰仟万]+[元圆][整正]/g)];
+  if (written.length) {
+    // Only unambiguous whole yuan up to 99 with a payment label. Never use a model for missing money.
+    if (written.length !== 1 || /\d/.test(text) || !/(?:实付|交易金额|付款金额|收款金额|退款到账|退款金额|支付金额)\s*:?\s*$/.test(text.slice(0, written[0].index))) return null;
+    const digits = "零壹贰叁肆伍陆柒捌玖";
+    const numeral = written[0][0].slice(0, -2);
+    if (!/^(?:[壹贰叁肆伍陆柒捌玖]?拾[壹贰叁肆伍陆柒捌玖]?|[壹贰叁肆伍陆柒捌玖])$/.test(numeral)) return null;
+    const [tens, units] = numeral.split("拾");
+    const yuan = units === undefined ? digits.indexOf(tens) : 10 * digits.indexOf(tens || "壹") + digits.indexOf(units || "零");
+    text = text.replace(written[0][0], yuan + "元");
+  }
   // An original order is context, never evidence of how much was returned.
   const original = /原(?:订单|支付|交易|实付)|实付|支付成功|订单金额/.test(text);
   const patterns = isRefund ? (original ? [refundAmount] : [refundAmount, ...amountPatterns]) : amountPatterns;

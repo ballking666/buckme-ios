@@ -104,21 +104,24 @@ function advanceClock(db: D1Database) {
 // Each JSON binding stays within D1's 2 MB string limit. All chunks commit in the same batch.
 function upsertRows(
   db: D1Database, table: "buckme_transactions" | "buckme_categories", rows: (BuckMeTransactionDTO | BuckMeCategoryDTO)[],
+  versioned: boolean,
 ) {
   const columns = table === "buckme_transactions" ? txColumns : categoryColumns;
   const data = columns.slice(1);
   const incoming = data.map((key) => `excluded.${key}`);
+  const same = `(${data.map((key) => `old.${key}`).join(", ")}) IS (${incoming.join(", ")})`;
+  const transactionTable = table === "buckme_transactions";
+  const tie = versioned ? `(${same}${transactionTable ? " OR (old.deleted_at IS NULL AND excluded.deleted_at IS NOT NULL)" : ""})`
+    : transactionTable ? "(old.deleted_at IS NULL OR excluded.deleted_at IS NOT NULL)" : "true";
   const statement = db.prepare(`
     INSERT INTO ${table} AS old (${columns.join(", ")}, changed_ms)
     SELECT ${columns.map((key) => `value ->> '$.${key}'`).join(", ")}, ${clockValue}
     FROM json_each(?) WHERE true
     ON CONFLICT(id) DO UPDATE SET
       ${data.map((key) => `${key} = excluded.${key}`).join(", ")},
-      changed_ms = CASE WHEN (${data.map((key) => `old.${key}`).join(", ")}) IS (${incoming.join(", ")})
-                        THEN old.changed_ms ELSE excluded.changed_ms END
-    WHERE rtrim(excluded.updated_at, 'Z') >= rtrim(old.updated_at, 'Z')
-    ${table === "buckme_transactions" ? `AND NOT (old.deleted_at IS NOT NULL AND excluded.deleted_at IS NULL
-      AND rtrim(excluded.updated_at, 'Z') = rtrim(old.updated_at, 'Z'))` : ""}
+      changed_ms = CASE WHEN ${same} THEN old.changed_ms ELSE excluded.changed_ms END
+    WHERE rtrim(excluded.updated_at, 'Z') > rtrim(old.updated_at, 'Z')
+       OR (rtrim(excluded.updated_at, 'Z') = rtrim(old.updated_at, 'Z') AND ${tie})
     RETURNING id
   `);
   const statements: D1PreparedStatement[] = [];
@@ -230,8 +233,10 @@ async function push(db: D1Database, body: Fields, versioned: boolean, headers: H
       || Number(head.last_transaction_ms) < Number(headers.get("X-BuckMe-Last-Transaction"))) {
       throw new Conflict("账本已更换或回退，请先核对");
     }
-    if (body.monthly_budget_cents !== undefined && body.monthly_budget_cents !== head.monthly_budget_cents
-      && expectedBudget !== head.budget_updated_at) throw new Conflict("预算已更改，请先核对");
+    if (body.monthly_budget_cents !== undefined && (!expectedBudget ||
+      (body.monthly_budget_cents !== head.monthly_budget_cents && expectedBudget !== head.budget_updated_at))) {
+      throw new Conflict("预算已更改，请先核对");
+    }
   }
   const transactions = list(body.transactions).map(transaction);
   const categories = list(body.categories).map(category);
@@ -250,8 +255,8 @@ async function push(db: D1Database, body: Fields, versioned: boolean, headers: H
       if (catalog.get(item.category_id)?.kind !== expected) throw new InputError("流水分类不存在或收支方向不符");
     }
   }
-  const txs = upsertRows(db, "buckme_transactions", transactions);
-  const cats = upsertRows(db, "buckme_categories", categories);
+  const txs = upsertRows(db, "buckme_transactions", transactions, versioned);
+  const cats = upsertRows(db, "buckme_categories", categories, versioned);
   const writes = [advanceClock(db), ...txs, ...cats];
   if (body.monthly_budget_cents !== undefined) {
     const budget = integer(body.monthly_budget_cents, "monthly_budget_cents", 0);
@@ -377,21 +382,18 @@ async function quickLog(env: Env, body: Fields, limited: boolean) {
   }
   cat = available.id;
   const needsCategory = body.category_id === undefined && (cat === "other_expense" || cat === "other_income");
-  let amount = body.amount_cents !== undefined ? integer(body.amount_cents, "amount_cents", 1)
+  const amount = body.amount_cents !== undefined ? integer(body.amount_cents, "amount_cents", 1)
     : body.amount_yuan !== undefined ? integer(yuanToCents(body.amount_yuan), "amount_yuan", 1) : receipt.amountCents;
   const source = choice(body.source ?? "shortcut_ocr", sources, "source");
   const now = new Date().toISOString();
   const occurredAt = instant(body.occurred_at ?? now, "occurred_at");
   const key = env.GEMINI_API_KEY?.trim();
   let suggestedCategory: string | null = null;
-  // Never ask a model to invent a price for an order ID, zero or several competing prices.
-  const writtenYuan = /[壹贰叁肆伍陆柒捌玖拾佰仟万]+[元圆]/.test(raw) && !/\d/.test(raw.normalize("NFKC"));
-  if (key && raw.trim() && (amount === null ? writtenYuan : needsCategory)) {
-    const hint = await suggestReceipt(env, key, raw, kind);
-    amount ??= hint?.amountCents ?? null;
-    if (needsCategory) suggestedCategory = hint?.categoryId ?? null;
-  }
   if (amount === null) throw new InputError("没认准实付金额，请填入明确的人民币金额");
+  if (key && raw.trim() && needsCategory) {
+    const hint = await suggestReceipt(env, key, raw, kind);
+    if (hint && (hint.amountCents === null || hint.amountCents === amount)) suggestedCategory = hint.categoryId;
+  }
   const [, inserted, found] = await db.batch<Fields>([
     advanceClock(db),
     db.prepare(`INSERT INTO buckme_transactions (${txColumns.join(", ")}, changed_ms)

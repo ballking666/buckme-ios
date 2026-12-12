@@ -88,6 +88,25 @@ describe("authentication and routing", () => {
 
 describe("sync", () => {
   const v2 = { "X-BuckMe-Protocol": "2" };
+  it("does not overwrite a v2 edit with different content at exactly the same revision", async () => {
+    const { data: state } = await call("sync/pull", undefined, v2);
+    const headers = { ...v2, "X-BuckMe-Ledger": state.ledger_id };
+    const send = async (row: BuckMeTransactionDTO) => (await call("sync/push", { transactions: [row] }, headers)).data;
+    const first = await send(tx);
+    expect(first.accepted_tx_ids).toEqual([tx.id]);
+    expect((await send(tx)).accepted_tx_ids).toEqual([tx.id]);
+    expect((await send({ ...tx, amount_cents: 995 })).accepted_tx_ids).toEqual([]);
+    expect((await call("sync/pull")).data.transactions).toEqual([tx]);
+    expect((await send({ ...tx, deleted_at: updated })).accepted_tx_ids).toEqual([tx.id]);
+    expect((await send(tx)).accepted_tx_ids).toEqual([]);
+  });
+
+  it("requires the v2 budget revision even for a no-op without a previous version", async () => {
+    const { data: state } = await call("sync/pull", undefined, v2);
+    const headers = { ...v2, "X-BuckMe-Ledger": state.ledger_id };
+    expect((await call("sync/push", { monthly_budget_cents: state.vault.monthly_budget_cents }, headers)).status).toBe(409);
+  });
+
   it("validates sync category directions and allows historical archived categories and joint imports", async () => {
     for (const category_id of ["unknown", "salary", "vault_transfer"]) {
       expect((await call("sync/push", { transactions: [{ ...tx, category_id }] })).status).toBe(400);
@@ -377,7 +396,7 @@ describe("optional Gemini fallback", () => {
 
   it("uses an active custom category and keeps the locally known amount", async () => {
     await call("sync/push", { categories: [cat, { ...cat, id: "retired", is_archived: true }] });
-    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(reply('{"amount_cents":9999,"category_id":"custom"}'));
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(reply('{"amount_cents":400,"category_id":"custom"}'));
     vi.stubGlobal("fetch", fetcher);
     const timeout = vi.spyOn(AbortSignal, "timeout");
     const { status, data } = await call("quick-log", { raw_text: "支付成功 ¥4.00\n商户名称：小铺" });
@@ -393,20 +412,25 @@ describe("optional Gemini fallback", () => {
     expect(request.contents[0].parts[0].text).not.toMatch(/retired|tutoring_income/);
   });
 
-  it("recovers a missing amount, keeps the explicit category, and replays the saved row during an outage", async () => {
-    env.GEMINI_MODEL = "fixture-model";
+  it("rejects a conflicting suggestion including the category", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply('{"amount_cents":9999,"category_id":"coffee"}')));
+    const { data } = await call("quick-log", { raw_text: "支付成功 ¥4.00" });
+    expect(data.transaction).toMatchObject({ amount_cents: 400, category_id: "other_expense" });
+  });
+
+  it("reads explicit financial numerals locally and safely replays the saved row", async () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(reply('{"amount_cents":800,"category_id":"food"}'));
     vi.stubGlobal("fetch", fetcher);
     const input = { id: "ocr-retry", raw_text: "支付成功\n实付捌元整", category_id: "daily" };
     const first = await call("quick-log", input);
     expect(first.data.transaction).toMatchObject({ amount_cents: 800, category_id: "daily" });
-    expect(fetcher.mock.calls[0][0]).toContain("/fixture-model:generateContent");
+    expect(fetcher).not.toHaveBeenCalled();
     delete env.GEMINI_API_KEY;
     expect(await call("quick-log", input)).toEqual(first);
-    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
-  it("keeps a locally recognized income category when only its amount is missing", async () => {
+  it("keeps a locally recognized income category for an explicit amount in financial numerals", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(reply('{"amount_cents":800,"category_id":"redpacket"}')));
     const { data } = await call("quick-log", { raw_text: "退款到账 捌元整" });
     expect(data.transaction).toMatchObject({ type: "income", category_id: "refund", amount_cents: 800 });
@@ -460,7 +484,7 @@ describe("optional Gemini fallback", () => {
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => reply('{"amount_cents":900,"category_id":"coffee"}'));
     vi.stubGlobal("fetch", fetcher);
     for (const raw_text of ["实付金额模糊", "退款处理中 ¥12", "交易状态：已取消 ¥18", "订单已取消 ¥29",
-      "支付成功\n¥12.00\n¥18.00", "实付 ¥0.00", "交易金额 12SGD", "退款成功\n原订单实付 ¥36",
+      "支付成功\n¥12.00\n¥18.00", "实付 ¥0.00", "交易金额 12SGD", "退款成功\n原订单实付 ¥36", "壹佰元优惠券", "实付捌元整\n实付柒元整",
       "微信支付\n交易时间：2026-12-03 09:41\n订单号：4200000000000012"]) {
       expect((await call("quick-log", { raw_text })).status, raw_text).toBe(400);
     }
