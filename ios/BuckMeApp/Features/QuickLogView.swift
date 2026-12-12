@@ -7,7 +7,9 @@ struct QuickLogView: View {
     @Binding var quickLogPresetDate: Date?
     @Environment(\.modelContext) private var context
     @Query(sort: \BuckMeCategory.sortOrder) private var categories: [BuckMeCategory]
-    @Query private var transactions: [BuckMeTransaction]
+    @State private var spent: Int64 = 0
+    @State private var templates: [QuickLogTemplate] = []
+    @Environment(\.scenePhase) private var phase
     @ObservedObject private var sync = SyncManager.shared
     @ObservedObject private var privacy = PrivacyManager.shared
     @State private var type = BuckMeTxType.expense
@@ -44,8 +46,25 @@ struct QuickLogView: View {
         engine.expression.dropFirst().contains { $0 == "+" || $0 == "-" }
     }
 
-    private var spent: Int64 {
-        LedgerBook.total(.expense, in: LedgerBook.monthRows(transactions, containing: .now))
+    private func refreshMetrics() {
+        let now = Date()
+        let start = BillingCycle.interval(containing: now, startDay: sync.config.cycleStartDay).start
+        let recent = Calendar.current.date(byAdding: .day, value: -45, to: now) ?? start
+        let cutoff = min(start, recent)
+        let descriptor = FetchDescriptor<BuckMeTransaction>(predicate: #Predicate {
+            $0.deletedAt == nil && $0.occurredAt >= cutoff && $0.occurredAt <= now
+        })
+        guard let rows = try? context.fetch(descriptor) else { return }
+        spent = LedgerBook.total(.expense, in: LedgerBook.monthRows(rows, containing: now, now: now))
+        let kind = type.rawValue
+        let active = Set(choices.map(\.id))
+        let count = rows.lazy.filter { $0.typeRaw == kind && $0.occurredAt >= recent && active.contains($0.categoryId) }.prefix(2).count
+        var candidates = rows
+        if count < 2 {
+            let all = FetchDescriptor<BuckMeTransaction>(predicate: #Predicate { $0.deletedAt == nil && $0.typeRaw == kind })
+            candidates = (try? context.fetch(all)) ?? rows
+        }
+        templates = BuckMeLedgerService.frequentTemplates(from: candidates, categories: categories, type: type, now: now)
     }
 
     private var date: Date { customDate ?? .now }
@@ -142,6 +161,14 @@ struct QuickLogView: View {
                 .presentationDetents([.medium, .large])
             }
         }
+        .onAppear { refreshMetrics() }
+        .onChange(of: type) { _, _ in refreshMetrics() }
+        .onChange(of: sync.config.cycleStartDay) { _, _ in refreshMetrics() }
+        .onChange(of: phase) { _, value in if value == .active { refreshMetrics() } }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in refreshMetrics() }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave).receive(on: RunLoop.main)) { _ in
+            refreshMetrics()
+        }
         .onChange(of: quickLogPresetDate, initial: true) { _, day in
             guard let day else { return }
             guard day <= .now else { quickLogPresetDate = nil; notice = Notice(text: "未来日期不能记为实付"); return }
@@ -185,11 +212,11 @@ struct QuickLogView: View {
                 showsCategories = true
                 HapticChoreographer.shared.play(.categoryDetent)
             } label: {
-                Image(systemName: "square.grid.2x2").frame(width: 40, height: 40)
+                Image(systemName: "square.grid.2x2").frame(width: 44, height: 44)
             }
             .accessibilityLabel("管理分类")
             Button { showsSettings = true } label: {
-                Image(systemName: "gearshape").frame(width: 40, height: 40)
+                Image(systemName: "gearshape").frame(width: 44, height: 44)
             }
             .accessibilityLabel("设置")
         }
@@ -349,12 +376,6 @@ struct QuickLogView: View {
 
     @ViewBuilder
     private var frequentStrip: some View {
-        let templates = BuckMeLedgerService.frequentTemplates(
-            from: transactions,
-            categories: categories,
-            type: type,
-            limit: 4
-        )
         if !templates.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("高频常用")
@@ -394,6 +415,10 @@ struct QuickLogView: View {
     }
 
     private func applyTemplate(_ template: QuickLogTemplate) {
+        guard (1...LedgerAmount.maximum).contains(template.typicalCents) else {
+            notice = Notice(text: "该笔金额超限，请在账单中更正")
+            return
+        }
         categoryID = template.categoryId
         note = template.note
         engine.expression = Self.cleanExpression(from: template.typicalCents)
@@ -548,7 +573,7 @@ struct AmountVisibilityButton: View {
         Button(action: privacy.toggle) {
             Image(systemName: privacy.hideAmounts ? "eye.slash" : "eye")
                 .font(.caption.weight(.semibold))
-                .frame(width: 30, height: 28).contentShape(Rectangle())
+                .frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(privacy.hideAmounts ? "显示金额" : "隐藏金额")

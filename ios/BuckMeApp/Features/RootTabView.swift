@@ -52,17 +52,23 @@ struct RootTabView: View {
             HapticChoreographer.shared.play(.categoryDetent)
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
-            guard phase == .active else { return }
-            let count = RecurringStore.shared.applyDue(in: context)
-            if let error = RecurringStore.shared.lastError {
-                recurringNotice = error
-            } else if count > 0 {
-                recurringNotice = "已自动记入 \(count) 笔固定账"
-                HapticChoreographer.shared.play(.expenseConfirm)
-            } else {
-                LedgerBook.refreshSnapshot(in: context)
-                Task { await LedgerBook.syncIfConfigured(in: context) }
-            }
+            if phase == .active { activate() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            if scenePhase == .active { activate() }
+        }
+    }
+
+    private func activate() {
+        let count = RecurringStore.shared.applyDue(in: context)
+        if let error = RecurringStore.shared.lastError {
+            recurringNotice = error
+        } else if count > 0 {
+            recurringNotice = "已自动记入 \(count) 笔固定账"
+            HapticChoreographer.shared.play(.expenseConfirm)
+        } else {
+            LedgerBook.refreshSnapshot(in: context)
+            Task { await LedgerBook.syncIfConfigured(in: context) }
         }
     }
 }
@@ -145,8 +151,9 @@ enum LedgerBook {
     }
 
     static func refreshSnapshot(in context: ModelContext) {
-        guard let rows = try? context.fetch(FetchDescriptor<BuckMeTransaction>()) else { return }
-        SyncManager.shared.refreshWidget(transactions: rows)
+        let sync = SyncManager.shared
+        guard !BuckMeWidgetSnapshot.sharedIsPrivate else { return }
+        sync.refreshWidget(in: context)
     }
 
     static func syncIfConfigured(in context: ModelContext) async {

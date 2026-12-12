@@ -365,14 +365,7 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         next.vaultGoalName = cleanName
         next.vaultGoalCents = cents
         config = next
-        let cached = BuckMeWidgetSnapshot.loadShared()
-        let calendar = Calendar.current
-        let today = calendar.isDateInToday(cached.updatedAt) ? cached.todayExpenseCents : 0
-        let month = cached.monthExpense(on: .now)
-        let mood = BuckMeLedgerService.riskProfile(monthExpenseCents: month, budgetCents: config.monthlyBudgetCents).mood
-        BuckMeLedgerService.writeWidgetSnapshot(todayExpenseCents: today, monthExpenseCents: month,
-            budgetCents: config.monthlyBudgetCents, macFundCents: cached.macFundCents,
-            vaultGoalCents: cents, vaultGoalName: cleanName, cycleStartDay: config.cycleStartDay, mood: mood)
+        if let context = LedgerBook.appContainer?.mainContext { refreshWidget(in: context) }
     }
 
     func saveMonthlyBudget(_ cents: Int64) {
@@ -381,14 +374,6 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         next.monthlyBudgetCents = cents
         next.pendingBudgetCents = cents
         config = next
-        let cached = BuckMeWidgetSnapshot.loadShared()
-        let calendar = Calendar.current
-        let today = calendar.isDateInToday(cached.updatedAt) ? cached.todayExpenseCents : 0
-        let month = cached.monthExpense(on: .now)
-        let mood = BuckMeLedgerService.riskProfile(monthExpenseCents: month, budgetCents: cents).mood
-        BuckMeLedgerService.writeWidgetSnapshot(todayExpenseCents: today, monthExpenseCents: month,
-            budgetCents: cents, macFundCents: cached.macFundCents,
-            vaultGoalCents: config.vaultGoalCents, vaultGoalName: config.vaultGoalName, cycleStartDay: config.cycleStartDay, mood: mood)
     }
 
     private func request(_ action: String, base: URL, token: String, since: String? = nil, page: String? = nil, probe: Bool = false,
@@ -647,7 +632,9 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
                 categories[cat.id] = row
             }
         }
-        do { try context.save() } catch { context.rollback(); throw error }
+        if context.hasChanges {
+            do { try context.save() } catch { context.rollback(); throw error }
+        }
         var next = config
         next.lastSyncAt = pull.serverTime
         next.offlineVaultAdjustmentCents = nil
@@ -666,10 +653,22 @@ final class SameOriginRedirects: NSObject, URLSessionTaskDelegate {
         config = next
         ledgerReview = nil
         budgetConflict = nil
-        if refresh { refreshWidget(transactions: try context.fetch(FetchDescriptor<BuckMeTransaction>())) }
+        if refresh { refreshWidget(in: context) }
         if pull.vault.macFundCents < 0 { throw SyncFailure.vaultConflict }
         return next.pendingBudgetCents != nil || rows.values.contains(where: \.needsSync)
             || categories.values.contains(where: { $0.syncedAt != $0.updatedAt })
+    }
+
+    func refreshWidget(in context: ModelContext) {
+        guard !BuckMeWidgetSnapshot.sharedIsPrivate else { return }
+        let now = Date()
+        let start = BillingCycle.interval(containing: now, startDay: config.cycleStartDay).start
+        let remote = config.lastSyncAt != nil
+        let query = FetchDescriptor<BuckMeTransaction>(predicate: #Predicate {
+            ($0.typeRaw == "expense" && $0.deletedAt == nil && $0.occurredAt >= start && $0.occurredAt <= now)
+                || (remote && $0.needsSync) || (!remote && ($0.typeRaw == "vault_in" || $0.typeRaw == "vault_out"))
+        })
+        if let rows = try? context.fetch(query) { refreshWidget(transactions: rows) }
     }
 
     func refreshWidget(transactions: [BuckMeTransaction]) {

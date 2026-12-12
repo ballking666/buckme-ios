@@ -90,7 +90,12 @@ struct QuickLogExpenseIntent: AppIntent {
         let savedNote = memo.isEmpty ? merchant : memo
         if requestID == nil, try Self.isRecentDuplicate(type: txType, cents: cents, note: savedNote,
                                                         in: container.mainContext) {
-            try await requestConfirmation(result: .result(dialog: "刚刚有一笔相同收支。确认是另一笔交易，仍要记入吗？"))
+            let prompt: IntentDialog = "刚刚有一笔相同收支。确认是另一笔交易，仍要记入吗？"
+            if #available(iOS 18, *) {
+                try await requestConfirmation(dialog: prompt)
+            } else {
+                try await requestConfirmation(result: .result(dialog: prompt))
+            }
         }
         do {
             if let requestID, try LedgerBook.contains(id: requestID, in: container.mainContext) {
