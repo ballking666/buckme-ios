@@ -1,0 +1,41 @@
+name: BuckMe checks
+on:
+  push:
+    branches-ignore: [main, gh-pages]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  cloud:
+    uses: ./.github/workflows/cloud.yml
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      BUCKME_VERSION: "1.0.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 XcodeGen
+        run: |
+          command -v xcodegen || brew install xcodegen
+          xcodegen --version
+
+      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+        with:
+          xcode-version: latest-stable
+
+      - name: 测试并构建设备包
+        working-directory: ios
+        run: bash verify.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BuckMe-preview
+          path: BuckMe.ipa
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

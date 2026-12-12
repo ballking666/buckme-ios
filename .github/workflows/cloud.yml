@@ -1,0 +1,25 @@
+name: Worker tests
+on:
+  workflow_call:
+  push:
+    branches: [main]
+    paths: ["cloud-sync/**", ".github/workflows/cloud.yml"]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: cloud-sync
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: cloud-sync/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test

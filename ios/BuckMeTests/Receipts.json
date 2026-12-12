@@ -1,0 +1,322 @@
+[
+  {
+    "id": "01",
+    "scenario": "普通消费",
+    "raw": "微信支付\n支付成功\n￥9.90\n收款方：瑞幸咖啡",
+    "type": "expense",
+    "cents": 990,
+    "category": "coffee"
+  },
+  {
+    "id": "02",
+    "scenario": "优惠后实付",
+    "raw": "支付宝\n订单金额：￥19.90\n优惠：￥10.00\n实付：￥9.90\n商户名称：瑞幸咖啡",
+    "type": "expense",
+    "cents": 990,
+    "category": "coffee"
+  },
+  {
+    "id": "03",
+    "scenario": "地铁",
+    "raw": "扣费凭证\n通过零钱扣款\n¥\n4.00\n扣费项目 成都地铁免密支付（乘车码）\n乘车路线 4号线成都西站-8号线净居寺",
+    "type": "expense",
+    "cents": 400,
+    "category": "transport"
+  },
+  {
+    "id": "04",
+    "scenario": "工资",
+    "raw": "代发工资\n入账金额 ¥8500.00",
+    "type": "income",
+    "cents": 850000,
+    "category": "salary"
+  },
+  {
+    "id": "05",
+    "scenario": "退款",
+    "raw": "退款成功\n原路退回\n到账金额 88.00",
+    "type": "income",
+    "cents": 8800,
+    "category": "refund"
+  },
+  {
+    "id": "06",
+    "scenario": "失败",
+    "raw": "微信支付 付款失败 ￥9.90 瑞幸咖啡",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "07",
+    "scenario": "取消",
+    "raw": "交易已取消\n订单金额 ¥38.00\n美团外卖",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "08",
+    "scenario": "待付款",
+    "raw": "等待付款\n商户名称：喜茶\n应付金额 ¥16.00",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "09",
+    "scenario": "美元",
+    "raw": "Apple Pay\n交易金额：9.90 USD\n商户名称：星巴克",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "10",
+    "scenario": "关闭",
+    "raw": "交易已关闭\n实付 ¥18.50\n麦当劳",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "11",
+    "scenario": "新币",
+    "raw": "实付金额 19.90 SGD\n星巴克",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "12",
+    "scenario": "部分退款",
+    "raw": "退款成功\n退款金额 ¥12.00\n原订单实付 ¥36.00",
+    "type": "income",
+    "cents": 1200,
+    "category": "refund"
+  },
+  {
+    "id": "13",
+    "scenario": "原支付成功",
+    "raw": "退款成功\n退款金额 ¥12.00\n原订单支付成功",
+    "type": "income",
+    "cents": 1200,
+    "category": "refund"
+  },
+  {
+    "id": "14",
+    "scenario": "积分加号",
+    "raw": "交易金额 ¥9.90\n会员积分 +10",
+    "type": "expense",
+    "cents": 990,
+    "category": null
+  },
+  {
+    "id": "15",
+    "scenario": "余额加号",
+    "raw": "瑞幸咖啡\n交易金额 ¥9.90\n余额 +¥80.00",
+    "type": "expense",
+    "cents": 990,
+    "category": "coffee"
+  },
+  {
+    "id": "16",
+    "scenario": "全角数字",
+    "raw": "Apple Pay\n交易金额：人民币１，２３４．５６\n书店",
+    "type": "expense",
+    "cents": 123456,
+    "category": "study"
+  },
+  {
+    "id": "17",
+    "scenario": "两个金额",
+    "raw": "支付成功\n¥12.00\n¥18.00",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "18",
+    "scenario": "无金额",
+    "raw": "微信支付\n交易时间：2026-12-03 09:41\n订单号：4200000000000012",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "19",
+    "scenario": "零钱支付",
+    "raw": "通过余额扣款 ¥4.00\n成都地铁",
+    "type": "expense",
+    "cents": 400,
+    "category": "transport"
+  },
+  {
+    "id": "20",
+    "scenario": "字段优先",
+    "raw": "支付成功 ¥8.00\n交易金额 ¥4.00",
+    "type": "expense",
+    "cents": 400,
+    "category": null
+  },
+  {
+    "id": "21",
+    "scenario": "课时费",
+    "raw": "已收款\n+¥88.00\n课时费",
+    "type": "income",
+    "cents": 8800,
+    "category": "tutoring_income"
+  },
+  {
+    "id": "22",
+    "scenario": "英文商户",
+    "raw": "支付成功\n商户名称：Steam\n¥39.00",
+    "type": "expense",
+    "cents": 3900,
+    "category": null
+  },
+  {
+    "id": "23",
+    "scenario": "品牌和业务词",
+    "raw": "支付成功\n商户名称：美团买药\n¥33.00",
+    "type": "expense",
+    "cents": 3300,
+    "category": "medical"
+  },
+  {
+    "id": "24",
+    "scenario": "理财收入",
+    "raw": "余额宝\n收益到账\n+¥0.18",
+    "type": "income",
+    "cents": 18,
+    "category": "invest"
+  },
+  {
+    "id": "25",
+    "scenario": "快递",
+    "raw": "支付成功\n商户名称：京东快递\n¥8.00",
+    "type": "expense",
+    "cents": 800,
+    "category": "daily"
+  },
+  {
+    "id": "26",
+    "scenario": "支付失败",
+    "raw": "微信支付\n支付失败\n交易金额：¥9.90\n瑞幸咖啡",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "27",
+    "scenario": "状态列中取消",
+    "raw": "商户：瑞幸咖啡\n交易金额 28.00\n交易状态：已取消",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "28",
+    "scenario": "退款在途",
+    "raw": "退款处理中\n退款金额 ¥12.00",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "29",
+    "scenario": "订单原价",
+    "raw": "支付成功\n商户名称：Bookstore\n¥18.00\n原价¥28.00",
+    "type": "expense",
+    "cents": 1800,
+    "category": null
+  },
+  {
+    "id": "30",
+    "scenario": "地铁明细",
+    "raw": "支付成功\n商户：成都地铁\n-4.00\n乘车时间 2026/12/05 07:29",
+    "type": "expense",
+    "cents": 400,
+    "category": "transport"
+  },
+  {
+    "id": "31",
+    "scenario": "订单取消",
+    "raw": "订单已取消\n订单金额 ¥68.00\n麦当劳",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "32",
+    "scenario": "收款",
+    "raw": "收款成功\n货款\n+¥128.00",
+    "type": "income",
+    "cents": 12800,
+    "category": null
+  },
+  {
+    "id": "33",
+    "scenario": "实付优先",
+    "raw": "支付成功\n交易金额 18.50\n实付金额 15.50\n优惠3元",
+    "type": "expense",
+    "cents": 1550,
+    "category": null
+  },
+  {
+    "id": "34",
+    "scenario": "零元交易",
+    "raw": "支付成功\n交易金额 ¥0.00\n优惠 ¥5.00",
+    "type": "review",
+    "cents": null,
+    "category": null
+  },
+  {
+    "id": "35",
+    "scenario": "赠送积分",
+    "raw": "消费成功\n-¥38.80\n商家名称：喜茶\n积分 +35",
+    "type": "expense",
+    "cents": 3880,
+    "category": "coffee"
+  },
+  {
+    "id": "36",
+    "scenario": "退款字段",
+    "raw": "已退款\n退款金额 21.00\n退款到账",
+    "type": "income",
+    "cents": 2100,
+    "category": "refund"
+  },
+  {
+    "id": "37",
+    "scenario": "最小金额",
+    "raw": "支付成功\n商品：手工皂\n¥0.01",
+    "type": "expense",
+    "cents": 1,
+    "category": null
+  },
+  {
+    "id": "38",
+    "scenario": "千分位",
+    "raw": "支付成功\n付款金额 ¥1,234.56\n商户名称：学校食堂",
+    "type": "expense",
+    "cents": 123456,
+    "category": "food"
+  },
+  {
+    "id": "39",
+    "scenario": "尾号",
+    "raw": "微信支付\n支付成功\n-¥12.99\n银行卡尾号 8888",
+    "type": "expense",
+    "cents": 1299,
+    "category": null
+  },
+  {
+    "id": "40",
+    "scenario": "积分奖励",
+    "raw": "交易金额 ¥42.00\n积分奖励 +20\n商户：星巴克",
+    "type": "expense",
+    "cents": 4200,
+    "category": "coffee"
+  }
+]
