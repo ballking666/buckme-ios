@@ -90,12 +90,7 @@ struct QuickLogExpenseIntent: AppIntent {
         let savedNote = memo.isEmpty ? merchant : memo
         if requestID == nil, try Self.isRecentDuplicate(type: txType, cents: cents, note: savedNote,
                                                         in: container.mainContext) {
-            let prompt: IntentDialog = "刚刚有一笔相同收支。确认是另一笔交易，仍要记入吗？"
-            if #available(iOS 18, *) {
-                try await requestConfirmation(dialog: prompt)
-            } else {
-                try await requestConfirmation(result: .result(dialog: prompt))
-            }
+            try await confirmRepeatedEntry("刚刚有一笔相同收支。确认是另一笔交易，仍要记入吗？")
         }
         do {
             if let requestID, try LedgerBook.contains(id: requestID, in: container.mainContext) {
@@ -137,6 +132,21 @@ struct QuickLogExpenseIntent: AppIntent {
         NSDecimalRound(&rounded, &scaled, 0, .plain)
         guard rounded >= 1, rounded <= Decimal(LedgerAmount.maximum) else { return nil }
         return NSDecimalNumber(decimal: rounded).int64Value
+    }
+}
+
+private extension AppIntent {
+    func confirmRepeatedEntry(_ prompt: IntentDialog) async throws {
+        if #available(iOS 18, *) {
+            try await requestConfirmation(dialog: prompt)
+        } else {
+            try await confirmOnIOS17(prompt)
+        }
+    }
+
+    @available(iOS, introduced: 17, deprecated: 18)
+    func confirmOnIOS17(_ prompt: IntentDialog) async throws {
+        try await requestConfirmation(result: .result(dialog: prompt))
     }
 }
 
@@ -182,7 +192,7 @@ struct CheckBudgetPaceIntent: AppIntent {
         let spent: Int64
         do {
             let container = try shortcutContainer()
-            spent = try container.mainContext.fetch(descriptor).reduce(0) { $0 + $1.amountCents }
+            spent = LedgerBook.total(.expense, in: try container.mainContext.fetch(descriptor))
         } catch { throw QuickLogError.read }
         let pace = BuckMeLedgerService.safeToSpend(monthExpenseCents: spent, budgetCents: config.monthlyBudgetCents,
                                                   now: now, cycleStartDay: config.cycleStartDay)
@@ -200,6 +210,7 @@ struct DepositToVaultIntent: AppIntent {
 
     @Parameter(title: "存入金额（元）") var amountYuan: Double
     @Parameter(title: "备注") var note: String?
+    @Parameter(title: "提交编号（同一笔重试请沿用）") var submissionID: String?
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
@@ -208,18 +219,23 @@ struct DepositToVaultIntent: AppIntent {
         guard let cents = QuickLogExpenseIntent.cents(from: amountYuan) else {
             throw $amountYuan.needsValueError("金额得大于零，按元再填一次")
         }
-        let container: ModelContainer
-        let balance: Int64
-        do {
-            container = try shortcutContainer()
-            let rows = try container.mainContext.fetch(FetchDescriptor<BuckMeTransaction>())
-            balance = LedgerBook.vaultBalance(in: rows)
-        } catch { throw QuickLogError.read }
+        let container = try shortcutContainer()
+        let context = container.mainContext
+        let requestID = QuickLogExpenseIntent.recordID(submissionID)
+        let savedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "快捷存入金库"
+        if requestID == nil, try QuickLogExpenseIntent.isRecentDuplicate(type: .vaultIn, cents: cents,
+                                                                         note: savedNote, in: context) {
+            try await confirmRepeatedEntry("刚刚已有相同的金库存入。确认是另一笔存款吗？")
+        }
+        if let requestID, try LedgerBook.contains(id: requestID, in: context) {
+            return .result(dialog: "这笔提交已处理，没有重复存入。")
+        }
+        let balance = LedgerBook.vaultBalance(in: try context.fetch(LedgerBook.vaultQuery()))
         let (newBalance, overflow) = balance.addingReportingOverflow(cents)
-        guard !overflow else { throw $amountYuan.needsValueError("金额超出金库可存范围，请重新填写") }
+        guard !overflow, newBalance <= LedgerAmount.maximum else { throw $amountYuan.needsValueError("金额超出金库可存范围，请重新填写") }
         do {
-            try LedgerBook.record(.vaultIn, cents: cents, categoryID: "vault_transfer", note: note ?? "快捷存入金库",
-                                  source: "manual", in: container.mainContext, sync: false)
+            try LedgerBook.record(.vaultIn, cents: cents, categoryID: "vault_transfer", note: savedNote,
+                                  source: "manual", in: context, sync: false, id: requestID ?? UUID().uuidString)
         } catch { throw QuickLogError.store }
         HapticChoreographer.shared.play(.vaultLockSnap)
         let amount = CurrencyFormat.groupedYuan(cents)

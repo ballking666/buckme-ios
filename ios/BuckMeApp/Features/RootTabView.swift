@@ -117,7 +117,7 @@ enum LedgerBook {
 
     static func permitsVaultChange(balance: Int64, delta: Int64) -> Bool {
         let (after, overflow) = balance.addingReportingOverflow(delta)
-        return !overflow && after >= min(0, balance)
+        return !overflow && after >= min(0, balance) && after <= max(balance, LedgerAmount.maximum)
     }
 
     // Keep an explicit deletion excluded even when an older aggregate still includes the lesson.

@@ -604,7 +604,7 @@ private struct LedgerChart: View {
     }
 
     var body: some View {
-        let total = LedgerBook.total(.expense, in: rows)
+        let total = slices.reduce(Int64(0)) { $0 + $1.cents }
         VStack(alignment: .leading, spacing: 12) {
             Picker("支出图表", selection: $mode) {
                 Text("分类占比").tag(LedgerChartMode.breakdown)

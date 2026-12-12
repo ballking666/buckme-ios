@@ -134,7 +134,7 @@ extension BuckMeLedgerService {
         let active = Dictionary(categories.filter { !$0.isArchived && $0.kindRaw == type.rawValue }
             .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let eligible = transactions.filter {
-            $0.deletedAt == nil && $0.typeRaw == type.rawValue && $0.occurredAt <= now && active[$0.categoryId] != nil
+            $0.deletedAt == nil && $0.hasValidAmount && $0.typeRaw == type.rawValue && $0.occurredAt <= now && active[$0.categoryId] != nil
         }
         let cutoff = Calendar.current.date(byAdding: .day, value: -45, to: now) ?? .distantPast
         let recent = eligible.filter { $0.occurredAt >= cutoff }

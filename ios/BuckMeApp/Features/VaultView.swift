@@ -45,7 +45,7 @@ struct VaultView: View {
                     }
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(alignment: .center, spacing: 8) {
-                            Text(goalName).font(.headline)
+                            Text(privacy.hideAmounts ? "金库" : goalName).font(.headline)
                             Spacer(minLength: 4)
                             Button {
                                 HapticChoreographer.shared.play(.categoryDetent)
@@ -64,8 +64,10 @@ struct VaultView: View {
                             .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
                             .lineLimit(1).minimumScaleFactor(0.45)
                             .foregroundStyle(BuckMeTheme.purpleDark)
-                        tank
-                        milestoneBadges
+                        if !privacy.hideAmounts {
+                            tank
+                            milestoneBadges
+                        }
                         Divider()
                         amountPicker
                         VaultHoldButton(title: "按住锁进金库", duration: 0.75, withdrawal: false,
@@ -110,7 +112,7 @@ struct VaultView: View {
         let monthRows = LedgerBook.monthRows(transactions, containing: .now)
         let monthNet = LedgerBook.total(.income, in: monthRows) - LedgerBook.total(.expense, in: monthRows)
         let hasTutoring = sync.config.remoteTutoringEarnedCents > 0
-        let coverage = LedgerBook.tutoringCoverage(in: transactions, earned: sync.config.remoteTutoringEarnedCents)
+        let coverage = LedgerBook.tutoringCoverage(in: transactions.filter { $0.occurredAt <= .now }, earned: sync.config.remoteTutoringEarnedCents)
         return BuckMeHeroCard(padding: 19) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 7) {
@@ -212,7 +214,7 @@ struct VaultView: View {
             HapticChoreographer.shared.play(.categoryDetent)
         } label: {
             Text(title).font(.subheadline.weight(.medium)).lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 40)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .foregroundStyle(quickCents == value ? BuckMeTheme.purpleDark : BuckMeTheme.ink)
                 .background(quickCents == value ? BuckMeTheme.purple.opacity(0.12) : BuckMeTheme.canvas,
                             in: RoundedRectangle(cornerRadius: 9))
@@ -225,7 +227,7 @@ struct VaultView: View {
         enteringAmount = false
         let previous = balance
         let (next, overflow) = previous.addingReportingOverflow(amount)
-        guard !overflow else { status = "这笔金额太大了"; return }
+        guard !overflow, next <= LedgerAmount.maximum else { status = "这笔金额太大了"; return }
         do {
             try LedgerBook.record(.vaultIn, cents: amount, categoryID: "vault_transfer", note: "", in: context)
             let crossed = milestones.last { previous < $0.cents && next >= $0.cents }
@@ -274,15 +276,12 @@ struct VaultView: View {
     private func withdraw() {
         guard let cents = LedgerAmount.cents(withdrawal) else { return }
         do {
-            let latest = try context.fetch(FetchDescriptor<BuckMeTransaction>())
-            guard cents <= LedgerBook.vaultBalance(in: latest) else {
-                withdrawalError = "金库余额已变动，请确认可取金额"
-                return
-            }
             try LedgerBook.record(.vaultOut, cents: cents, categoryID: "vault_transfer", note: "", in: context)
             HapticChoreographer.shared.play(.undoSnap)
             status = "已撬出 \(CurrencyFormat.groupedYuan(cents)) 到活期"
             confirmsWithdrawal = false
+        } catch LedgerError.insufficientVault {
+            withdrawalError = "金库余额已变动，请确认可取金额"
         } catch { withdrawalError = "取出失败，请再试一次" }
     }
 }
@@ -313,7 +312,7 @@ private struct VaultGoalSheet: View {
         NavigationStack {
             Form {
                 Section("目标名称") {
-                    TextField("例如：储备金库、旅行基金", text: $name)
+                    PrivateLedgerField("金库目标名称", text: $name)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(presetNames, id: \.self) { preset in

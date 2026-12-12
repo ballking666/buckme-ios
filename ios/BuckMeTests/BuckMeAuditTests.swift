@@ -111,6 +111,11 @@ final class BuckMeAuditTests: XCTestCase {
         XCTAssertFalse(try QuickLogExpenseIntent.isRecentDuplicate(type: .income, cents: 123, note: "店甲", in: context))
         XCTAssertEqual(QuickLogExpenseIntent.recordID("order-1"), QuickLogExpenseIntent.recordID(" order-1 "))
         XCTAssertNotEqual(QuickLogExpenseIntent.recordID("order-2"), QuickLogExpenseIntent.recordID("order-1"))
+        let id = try XCTUnwrap(QuickLogExpenseIntent.recordID("vault-1"))
+        try LedgerBook.record(.vaultIn, cents: 150, categoryID: "vault_transfer", note: "目标", in: context, sync: false, id: id)
+        XCTAssertTrue(try LedgerBook.contains(id: id, in: context))
+        XCTAssertTrue(try QuickLogExpenseIntent.isRecentDuplicate(type: .vaultIn, cents: 150, note: "目标", in: context))
+        XCTAssertFalse(try QuickLogExpenseIntent.isRecentDuplicate(type: .vaultOut, cents: 150, note: "目标", in: context))
     }
 
     func testVisionCountsSkippedAndCappedRows() throws {
@@ -174,6 +179,9 @@ final class BuckMeAuditTests: XCTestCase {
         XCTAssertFalse(LedgerBook.permitsVaultChange(balance: -6000, delta: -1))
         XCTAssertTrue(LedgerBook.permitsVaultChange(balance: -6000, delta: 1))
         XCTAssertFalse(LedgerBook.permitsVaultChange(balance: .max, delta: 1))
+        XCTAssertTrue(LedgerBook.permitsVaultChange(balance: LedgerAmount.maximum - 1, delta: 1))
+        XCTAssertFalse(LedgerBook.permitsVaultChange(balance: LedgerAmount.maximum, delta: 1))
+        XCTAssertTrue(LedgerBook.permitsVaultChange(balance: LedgerAmount.maximum + 1, delta: -1))
     }
 
     @MainActor
