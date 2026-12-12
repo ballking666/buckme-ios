@@ -290,11 +290,23 @@ describe("optional Gemini fallback", () => {
       .mockRejectedValueOnce(new DOMException("timed out", "TimeoutError"))
       .mockResolvedValueOnce(Response.json({ candidates: [] }));
     vi.stubGlobal("fetch", fetcher);
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 4; attempt++) {
       expect((await call("quick-log", { raw_text: "实付 ¥4.00" })).data.transaction).toMatchObject({ amount_cents: 400, category_id: "other_expense" });
     }
-    expect((await call("quick-log", { raw_text: "实付金额模糊" })).status).toBe(400);
     expect(fetcher).toHaveBeenCalledTimes(4);
+  });
+
+  it("never asks the model to resolve ambiguities or save a non-payment", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => reply('{"amount_cents":900,"category_id":"coffee"}'));
+    vi.stubGlobal("fetch", fetcher);
+    for (const raw_text of ["实付金额模糊", "退款处理中 ¥12", "交易状态：已取消 ¥18", "订单已取消 ¥29",
+      "支付成功\n¥12.00\n¥18.00", "实付 ¥0.00", "交易金额 12SGD", "退款成功\n原订单实付 ¥36",
+      "微信支付\n交易时间：2026-12-03 09:41\n订单号：4200000000000012"]) {
+      expect((await call("quick-log", { raw_text })).status, raw_text).toBe(400);
+    }
+    expect((await call("quick-log", { raw_text: "支付失败 ¥9", amount_cents: 900 })).status).toBe(400);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect((await call("sync/pull")).data.transactions).toHaveLength(0);
   });
 
   it("skips Gemini for resolved or structured input, invalid payments and a blank key", async () => {

@@ -159,6 +159,7 @@ enum GeminiClassifier {
     static func parseResponse(data: Data, allowedCategories: [(id: String, kind: String)]) -> GeminiReceiptResult? {
         guard let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let candidate = (body["candidates"] as? [[String: Any]])?.first,
+              candidate["finishReason"] == nil || candidate["finishReason"] as? String == "STOP",
               let content = candidate["content"] as? [String: Any],
               let parts = content["parts"] as? [[String: Any]] else { return nil }
         let text = parts
@@ -293,6 +294,7 @@ extension GeminiClassifier {
     static func parseVisionResponse(data: Data, allowedCategories: [(id: String, kind: String)]) -> [GeminiVisionItem] {
         guard let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let candidate = (body["candidates"] as? [[String: Any]])?.first,
+              candidate["finishReason"] == nil || candidate["finishReason"] as? String == "STOP",
               let content = candidate["content"] as? [String: Any],
               let parts = content["parts"] as? [[String: Any]] else { return [] }
         var json = parts.filter { ($0["thought"] as? Bool) != true }.compactMap { $0["text"] as? String }

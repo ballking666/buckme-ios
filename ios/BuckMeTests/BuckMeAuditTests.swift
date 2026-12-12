@@ -26,4 +26,27 @@ final class BuckMeAuditTests: XCTestCase {
             if let category = sample.category { XCTAssertEqual(result.categoryId, category, label) }
         }
     }
+
+    func testUntrustedSuggestionsCannotMixFieldsOrTrainMemory() throws {
+        let local = BuckMeLedgerService.parseQuickLogText("支付成功 ¥4.00")
+        XCTAssertFalse(local.accepts(.init(type: .income, amountCents: 400, categoryId: "salary", merchant: ""), cents: 400))
+        XCTAssertFalse(local.accepts(.init(type: .expense, amountCents: 999, categoryId: "food", merchant: ""), cents: 400))
+        XCTAssertTrue(local.accepts(.init(type: .expense, amountCents: nil, categoryId: "food", merchant: ""), cents: 400))
+        let answer = #"{"type":"expense","amount_cents":400,"category_id":"food","merchant":"shop"}"#
+        let candidate: [String: Any] = ["finishReason": "MAX_TOKENS", "content": ["parts": [["text": answer]]]]
+        let data = try JSONSerialization.data(withJSONObject: ["candidates": [candidate]])
+        XCTAssertNil(GeminiClassifier.parseResponse(data: data, allowedCategories: [("food", "expense")]))
+        XCTAssertTrue(GeminiClassifier.parseVisionResponse(data: data, allowedCategories: [("food", "expense")]).isEmpty)
+    }
+
+    func testMerchantMemoryKeepsNewestCorrection() {
+        MerchantCategoryMemory.clear()
+        defer { MerchantCategoryMemory.clear() }
+        for i in 0..<300 { MerchantCategoryMemory.learn(merchantOrNote: "z-store-\(i)", categoryId: "coffee") }
+        MerchantCategoryMemory.learn(merchantOrNote: "a-latest", categoryId: "study")
+        XCTAssertEqual(MerchantCategoryMemory.count, 300)
+        XCTAssertEqual(MerchantCategoryMemory.lookup(merchant: "a-latest", rawText: ""), "study")
+        XCTAssertNil(MerchantCategoryMemory.lookup(merchant: "a-latest", rawText: "", type: .income))
+        XCTAssertEqual(BuckMeLedgerService.parseQuickLogText("商户名称：Steam\n¥39").categoryId, "fun")
+    }
 }

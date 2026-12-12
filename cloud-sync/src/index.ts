@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { choice, InputError, instant, integer, object, text, type Fields } from "./validation";
 import { vesselHealth, vesselPull, vesselPush } from "./vessel";
-import { inferCategory, parseReceipt, unsupportedReceipt, yuanToCents, type BuckMeTxType } from "./parser";
+import { inferCategory, parseReceipt, yuanToCents, type BuckMeTxType } from "./parser";
 export type { BuckMeTxType } from "./parser";
 
 export interface Env {
@@ -261,6 +261,7 @@ async function quickLog(env: Env, body: Fields) {
   }
   const raw = text(body.raw_text ?? "", "raw_text", true);
   const receipt = parseReceipt(raw);
+  if (receipt.unsupported) throw new InputError("凭证状态或币种不支持自动记账，请手动核对");
   const type = choice(body.type === undefined ? receipt.type : body.type, txTypes, "type");
   const kind = type === "vault_in" || type === "vault_out" ? "vault" : type;
   const merchant = text(body.merchant ?? receipt.merchant, "merchant", true);
@@ -274,7 +275,9 @@ async function quickLog(env: Env, body: Fields) {
   const occurredAt = instant(body.occurred_at ?? now, "occurred_at");
   const key = env.GEMINI_API_KEY?.trim();
   let suggestedCategory: string | null = null;
-  if (key && raw.trim() && (needsCategory || amount === null) && !unsupportedReceipt(raw.normalize("NFKC"))) {
+  // Never ask a model to invent a price for an order ID, zero or several competing prices.
+  const writtenYuan = /[壹贰叁肆伍陆柒捌玖拾佰仟万]+[元圆]/.test(raw) && !/\d/.test(raw.normalize("NFKC"));
+  if (key && raw.trim() && (amount === null ? writtenYuan : needsCategory)) {
     const hint = await suggestReceipt(env, key, raw, kind);
     amount ??= hint?.amountCents ?? null;
     if (needsCategory) suggestedCategory = hint?.categoryId ?? null;

@@ -8,6 +8,11 @@ struct QuickLogParseResult {
     let merchant: String
     let type: BuckMeTxType
     let needsAI: Bool
+    let unsupported: Bool
+
+    func accepts(_ suggestion: GeminiReceiptResult, cents: Int64) -> Bool {
+        !unsupported && type == suggestion.type && (suggestion.amountCents == nil || suggestion.amountCents == cents)
+    }
 }
 
 struct QuickLogTemplate: Identifiable, Equatable {
@@ -91,13 +96,13 @@ enum MerchantCategoryMemory {
         let direction = type ?? (BuckMeCategory.defaultSeeds.contains { $0.id == categoryId && $0.kind == "income" }
                                  ? .income : .expense)
         var map = allMappings(for: direction)
+        let orderKey = Self.key(for: direction) + ".order"
+        var order = defaults.stringArray(forKey: orderKey) ?? map.keys.sorted()
+        order.removeAll { $0 == key }
+        order.append(key)
         map[key] = categoryId
-        if map.count > maxEntries {
-            let trimmed = map.keys.sorted().suffix(maxEntries)
-            var next: [String: String] = [:]
-            for k in trimmed { next[k] = map[k] }
-            map = next
-        }
+        while order.count > maxEntries { map.removeValue(forKey: order.removeFirst()) }
+        defaults.set(order, forKey: orderKey)
         defaults.set(map, forKey: Self.key(for: direction))
     }
 
@@ -115,8 +120,10 @@ enum MerchantCategoryMemory {
     }
 
     static func clear() {
-        defaults.removeObject(forKey: storageKey)
-        defaults.removeObject(forKey: key(for: .income))
+        for name in [storageKey, key(for: .income)] {
+            defaults.removeObject(forKey: name)
+            defaults.removeObject(forKey: name + ".order")
+        }
     }
 }
 
@@ -316,7 +323,7 @@ extension BuckMeLedgerService {
     private static let action = "(?:\(debit)|\(credit))"
     private static let currency = #"(?i:CN¥|¥|￥|CNY|RMB|人民币)"#
     private static let excludedFields: NSRegularExpression = {
-        let prices = #"余额(?!宝|\h*(?:扣款|支付|付款))|优惠(?:金额)?|立减|折扣|原价|手续费|红包抵扣|积分抵扣"#
+        let prices = #"余额(?!宝|\h*(?:扣款|支付|付款))|优惠(?:金额)?|立减|折扣|原价|手续费|红包抵扣|(?:会员)?积分(?:抵扣|奖励)?"#
         let details = #"卡号末四位|卡号尾号|订单号|订单编号|交易单号|流水号|商户单号|乘车路线|路线|车次|班次|座位号|取餐号|排队号|桌号|版本(?:号)?|(?i:\bversion\b)"#
         let separator = #"\h*[:：]?\h*(?:\R\h*)?"#
         let value = "[-+]?\\h*(?:\(currency)\\s*)?[-+]?\\h*[0-9][0-9.,]*(?:\\h*[元折%])?"
@@ -336,9 +343,10 @@ extension BuckMeLedgerService {
         let signed = #"(?<![^\s:：])[-+]\h*"#
         let start = #"(?<![a-zA-Z0-9.,/-])(?<![0-9]:)"#
         return [
+            "(?:退款金额|到账金额|退回金额)" + labelPrefix + optionalCurrency + number,
             paid + labelPrefix + optionalCurrency + number,
             priceLabel + labelPrefix + optionalCurrency + number,
-            action + labelPrefix + "(?:(?:\(currency)|\(ocrY))\\s*)?[-+]?\\h*" + number,
+            action + #"\h*[:：]?\h*[-+]?\h*"# + "(?:(?:\(currency)|\(ocrY))\\s*)?[-+]?\\h*" + number,
             #"[-+]?\h*"# + currency + #"\s*[-+]?\h*"# + number,
             start + #"[-+]?\h*"# + number + #"\h*元(?!\h*[/每])"#,
             #"(?m)^[ \t]*(?:[¥￥Y][ \t]*)?[-+]?[ \t]*"# + decimal + #"[ \t]*$"#,
@@ -348,11 +356,13 @@ extension BuckMeLedgerService {
         ].map { try! NSRegularExpression(pattern: $0) }
     }()
 
-    private static func primaryAmount(in text: String) -> (cents: Int64?, hasPlus: Bool) {
+    private static func primaryAmount(in text: String, refund: Bool) -> (cents: Int64?, hasPlus: Bool) {
         let payment = excludedFields.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
                                                               withTemplate: "\n")
         let range = NSRange(payment.startIndex..., in: payment)
-        for pattern in amountPatterns {
+        let hasOriginal = text.range(of: #"原(?:订单|支付|交易|实付)|实付|支付成功|订单金额"#, options: .regularExpression) != nil
+        let patterns = refund && hasOriginal ? amountPatterns.prefix(1) : amountPatterns.dropFirst(refund ? 0 : 1)
+        for pattern in patterns {
             var amount: Int64?
             var hasPlus = false
             for match in pattern.matches(in: payment, range: range) {
@@ -371,10 +381,15 @@ extension BuckMeLedgerService {
 
     static func parseQuickLogText(_ raw: String) -> QuickLogParseResult {
         let text = raw.precomposedStringWithCompatibilityMapping.replacingOccurrences(of: "−", with: "-")
-        let amount = primaryAmount(in: text)
+        let failed = #"(?:支付|付款|交易|订单|扣款|收款|退款|转账)(?:状态)?:?(?:已)?(?:失败|取消|关闭|撤销|处理中|待确认|未成功)|(?:已|状态:)(?:取消|关闭|撤销|失败)|待(?:支付|付款|收款|入账)|等待(?:支付|付款|收款)|未(?:支付|付款|到账)|退款中|申请退款|退款申请|审核中"#
+        let otherCurrency = #"(?i)(?<![a-z])(?:USD|HKD|JPY|EUR|GBP|SGD|AUD|CAD|TWD|KRW|THB|MYR|INR|CHF|NZD|PHP|IDR|VND|MOP)(?![a-z])|[$€£₩₹฿]|美元|美金|港[元币]|日[元圆]|欧元|英镑|新台币|新加坡元|新币|新加坡币|韩元|泰铢|澳元|加元|马币|令吉"#
+        let unsupported = text.filter { !$0.isWhitespace }.range(of: failed, options: .regularExpression) != nil
+            || text.range(of: otherCurrency, options: .regularExpression) != nil
+        let refund = text.range(of: "退款成功|已退款|退款到账|原路退回|退款金额", options: .regularExpression) != nil
+        let amount = primaryAmount(in: text, refund: refund)
         let expense = debit + #"|扣费凭证|微信代扣|免密支付|实付|应付金额|扣费项目|支出金额|向.+付款"#
         let income = credit + #"|二维码收款|对方已转账|来自.+的转账|收款到账|到账通知|原路退回|收到红包|领取了.+红包|红包已存入|工资发放|薪资发放|代发工资|报销到账|奖金发放|分红到账|收益到账|收款金额|入账金额|到账金额|转入金额|收入金额"#
-        let isIncome = text.range(of: expense, options: .regularExpression) == nil
+        let isIncome = refund || text.range(of: expense, options: .regularExpression) == nil
             && (amount.hasPlus || text.range(of: income, options: .regularExpression) != nil)
         let type: BuckMeTxType = isIncome ? .income : .expense
 
@@ -397,7 +412,16 @@ extension BuckMeLedgerService {
         }
         func categoryByRules(for candidate: String) -> String? {
             let lower = candidate.lowercased()
-            return (isIncome ? incomeWords : categoryWords).first { $0.1.contains(where: lower.contains) }?.0
+            if isIncome { return refund ? "refund" : incomeWords.first { $0.1.contains(where: lower.contains) }?.0 }
+            // A specific service such as 京东快递 takes precedence over its marketplace.
+            var best: (String, Int)?
+            for (id, words) in categoryWords {
+                for word in words where word.count > (best?.1 ?? 0) && lower.contains(word) {
+                    if word == "tea", lower.range(of: #"(?<![a-z])tea(?![a-z])"#, options: .regularExpression) == nil { continue }
+                    best = (id, word.count)
+                }
+            }
+            return best?.0
         }
         let choices = candidates(in: text)
         let merchant = explicit.flatMap { candidates(in: $0).first }
@@ -408,9 +432,9 @@ extension BuckMeLedgerService {
         let byRules = isIncome ? categoryByRules(for: text) : (categoryByRules(for: merchant) ?? categoryByRules(for: text))
         let category = MerchantCategoryMemory.lookup(merchant: merchant, rawText: text, type: type) ?? byRules ?? fallback
         let uncertain = amount.cents == nil || category == "other_expense" || category == "other_income"
-        let needsAI = uncertain && text.rangeOfCharacter(from: .alphanumerics) != nil
-        return QuickLogParseResult(amountCents: amount.cents, categoryId: category, merchant: merchant,
-                                   type: type, needsAI: needsAI)
+        let needsAI = !unsupported && uncertain && text.rangeOfCharacter(from: .alphanumerics) != nil
+        return QuickLogParseResult(amountCents: unsupported ? nil : amount.cents, categoryId: category, merchant: merchant,
+                                   type: type, needsAI: needsAI, unsupported: unsupported)
     }
 
     static func exportCSV(transactions: [BuckMeTransaction], categories: [BuckMeCategory]) -> String {

@@ -18,6 +18,9 @@ struct QuickLogExpenseIntent: AppIntent {
         let memo = note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let source = raw.isEmpty && amountYuan != nil ? "apple_pay" : "shortcut_ocr"
         let parsed = BuckMeLedgerService.parseQuickLogText(raw.isEmpty ? memo : raw)
+        guard raw.isEmpty || !parsed.unsupported else {
+            return .result(dialog: "未记账。请核对交易状态和币种，确认到账后再手动记入人民币金额。")
+        }
         let requested = categoryName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let container: ModelContainer
         let categories: [BuckMeCategory]
@@ -29,8 +32,11 @@ struct QuickLogExpenseIntent: AppIntent {
         } catch { throw QuickLogError.store }
 
         var ai: GeminiReceiptResult?
-        if !raw.isEmpty && requested.isEmpty && parsed.needsAI && GeminiSettings.shared.isActive {
-            ai = await GeminiClassifier.classify(rawText: raw, categories: categories, timeout: 3.0)
+        if !raw.isEmpty && requested.isEmpty && parsed.needsAI && GeminiSettings.shared.isActive,
+           let knownCents = amountYuan.flatMap(Self.cents(from:)) ?? parsed.amountCents,
+           let suggestion = await GeminiClassifier.classify(rawText: raw, categories: categories, timeout: 3.0),
+           parsed.accepts(suggestion, cents: knownCents) {
+            ai = suggestion
         }
         let txType: BuckMeTxType
         let category: BuckMeCategory
@@ -43,7 +49,7 @@ struct QuickLogExpenseIntent: AppIntent {
             category = match
             txType = match.kindRaw == "income" ? .income : .expense
         } else {
-            txType = ai?.type ?? parsed.type
+            txType = parsed.type
             let fallback = txType == .income ? "other_income" : "other_expense"
             var inferred = ai?.categoryId ?? parsed.categoryId
             if ai == nil && inferred == fallback && !raw.isEmpty && !memo.isEmpty {
@@ -61,7 +67,7 @@ struct QuickLogExpenseIntent: AppIntent {
                 throw $amountYuan.needsValueError("金额得大于零，按元再填一次")
             }
             cents = amount
-        } else if let amount = parsed.amountCents ?? ai?.amountCents {
+        } else if let amount = parsed.amountCents {
             cents = amount
         } else {
             let prompt: IntentDialog = txType == .income ? "这笔收了多少元？" : "这笔花了多少元？"
@@ -77,10 +83,6 @@ struct QuickLogExpenseIntent: AppIntent {
                                   note: memo.isEmpty ? merchant : memo, source: source,
                                   in: container.mainContext, sync: false)
         } catch { throw QuickLogError.store }
-        if let ai, !ai.merchant.isEmpty, category.id == ai.categoryId,
-           category.id != "other_income", category.id != "other_expense" {
-            MerchantCategoryMemory.learn(merchantOrNote: ai.merchant, categoryId: category.id, type: txType)
-        }
         HapticChoreographer.shared.play(txType == .income ? .incomeConfirm : .expenseConfirm)
         let amount = CurrencyFormat.yuan(txType == .income ? cents : -cents, signed: true)
         return .result(dialog: "buckme · 已记 \(amount)（\(category.name)）")

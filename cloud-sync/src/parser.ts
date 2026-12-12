@@ -18,8 +18,9 @@ const paidLabel = /实际(?:支付|付款)(?:金额)?|实付(?:合计|款?(?:金
 const amountLabel = /支付金额|付款金额|交易金额|扣款金额|收款金额|入账金额|到账金额|退款金额|合计/;
 const expenseMarker = /扣费凭证|通过.{0,12}扣款|支付成功|付款成功|扣费成功|扣款成功|实付|免密支付|扣费项目/;
 const incomeMarker = /收款成功|已收款|收到转账|已存入零钱|转入零钱|退款到账|退款成功|原路退回|到账通知|收到红包|工资发放|代发工资|报销到账|奖金发放|收益到账|收款金额|入账金额|到账金额/;
-const positiveMarker = new RegExp(String.raw`\+\s*(?:${currency}|${price})`, "i");
-const metadataLabel = /乘车路线|路线|乘车时间|车次|班次|座位号|取餐号|余额|优惠|立减|折扣|原价|红包抵扣|手续费|订单(?:编)?号|交易单号|流水号|卡号(?:尾号|末四位)?|尾号|末四位/;
+const refund = /退款成功|已退款|退款到账|原路退回|退款金额/;
+const refundAmount = new RegExp(String.raw`(?:退款金额|到账金额|退回金额)${beforePrice}${price}`, "gi");
+const metadataLabel = /乘车路线|路线|乘车时间|车次|班次|座位号|取餐号|余额(?!宝|[ \t]*(?:扣款|支付|付款))|(?:会员)?积分(?:奖励|抵扣)?|优惠|立减|折扣|原价|红包抵扣|手续费|订单(?:编)?号|交易单号|流水号|卡号(?:尾号|末四位)?|尾号|末四位/;
 // OCR may put a field's value on the next line, or put the next payment field on the same line.
 const metadataField = new RegExp(
   String.raw`(?:${metadataLabel.source})(?:金额)?[ \t]*(?:\(元\))?[ \t]*:?[ \t]*(?:\n[ \t]*)?(?:${currency}[ \t]*\n[ \t]*)?[^\n]*?` +
@@ -29,28 +30,31 @@ const metadataField = new RegExp(
 const amountPatterns = [
   new RegExp(String.raw`(?:${paidLabel.source})${beforePrice}${price}`, "gi"),
   new RegExp(String.raw`(?:${amountLabel.source})${beforePrice}${price}`, "gi"),
-  new RegExp(String.raw`${currency}\s*[-+−]?\s*${price}|(?<![\d.,])${price}\s*元`, "gi"),
+  new RegExp(String.raw`[-+−]?[ \t]*${currency}\s*[-+−]?\s*${price}|(?<![\d.,])[-+−]?[ \t]*${price}\s*元`, "gi"),
   new RegExp(String.raw`(?:${expenseMarker.source}|${incomeMarker.source}|交易成功)${beforePrice}${price}`, "gi"),
   new RegExp(String.raw`\+\s*${price}`, "g"),
   /^[ \t]*(?:Y[ \t]*)?[-+−]?[ \t]*(\d+\.\d{2})[ \t]*$/gim,
 ];
 
-export function unsupportedReceipt(text: string): boolean {
-  return /(?:支付|付款|交易)(?:失败|已取消|已关闭)|等待付款|待付款/.test(text)
-    || /\b(?:USD|HKD|JPY|EUR|GBP|SGD|AUD|CAD|TWD|KRW)\b|[$€£₩]|美元|港[元币]|日[元圆]|欧元|英镑|新台币/i.test(text);
+function unsupportedReceipt(text: string): boolean {
+  return /(?:支付|付款|交易|订单|扣款|收款|退款|转账)(?:状态)?[:：]?(?:已)?(?:失败|取消|关闭|撤销|处理中|待确认|未成功)|(?:已|状态:)(?:取消|关闭|撤销|失败)|待(?:支付|付款|收款|入账)|等待(?:支付|付款|收款)|未(?:支付|付款|到账)|退款中|申请退款|退款申请|审核中/.test(text.replace(/\s/g, ""))
+    || /(?<![a-z])(?:USD|HKD|JPY|EUR|GBP|SGD|AUD|CAD|TWD|KRW|THB|MYR|INR|CHF|NZD|PHP|IDR|VND|MOP)(?![a-z])|[$€£₩₹฿]|美元|美金|港[元币]|日[元圆]|欧元|英镑|新台币|新加坡元|新币|新加坡币|韩元|泰铢|澳元|加元|马币|令吉/i.test(text);
 }
 
-function receiptAmount(text: string): number | null {
-  if (unsupportedReceipt(text)) return null;
-  for (const pattern of amountPatterns) {
-    const candidates = new Set<number>();
+function receiptAmount(text: string, isRefund: boolean) {
+  // An original order is context, never evidence of how much was returned.
+  const original = /原(?:订单|支付|交易|实付)|实付|支付成功|订单金额/.test(text);
+  const patterns = isRefund ? (original ? [refundAmount] : [refundAmount, ...amountPatterns]) : amountPatterns;
+  for (const pattern of patterns) {
+    let amount: number | null = null;
+    let plus = false;
     for (const match of text.matchAll(pattern)) {
       const cents = yuanToCents(match[1] ?? match[2]);
-      if (cents === null) return null;
-      candidates.add(cents);
+      if (cents === null || (amount !== null && amount !== cents)) return null;
+      amount = cents;
+      plus ||= match[0].includes("+");
     }
-    if (candidates.size > 1) return null;
-    if (candidates.size === 1) return [...candidates][0];
+    if (amount !== null) return { amount, plus };
   }
   return null;
 }
@@ -58,21 +62,27 @@ function receiptAmount(text: string): number | null {
 export function parseReceipt(raw: string) {
   const text = raw.normalize("NFKC").replace(/\r\n?/g, "\n");
   const payment = text.replace(metadataField, "\n");
-  const incoming = !expenseMarker.test(text) && (incomeMarker.test(text) || positiveMarker.test(payment));
+  const isRefund = refund.test(text);
+  const unsupported = unsupportedReceipt(text);
+  const result = unsupported ? null : receiptAmount(payment, isRefund);
+  const incoming = isRefund || (!expenseMarker.test(text) && (incomeMarker.test(text) || result?.plus || /^\s*\+\s*¥\s*$/.test(payment)));
   const type: "income" | "expense" = incoming ? "income" : "expense";
   const merchant = /(?:商户全称|商户名称|商家名称|收款方|收款商户|商户|商家|Merchant|扣费项目)\s*:?\s*([^\n¥:]{1,80})/i
     .exec(text)?.[1].split(/\s+(?:实付|付款|交易|订单|支付|乘车路线|路线|CNY|RMB)/i)[0].trim() ?? "";
-  return { type, amountCents: receiptAmount(payment), merchant };
+  return { type, amountCents: result?.amount ?? null, merchant, unsupported };
 }
 
 const expenseCategories: [RegExp, string][] = [
+  [/买药|京东健康|药房|药店|医院|诊所|医疗/, "medical"],
+  [/快递|顺丰|菜鸟/, "daily"],
+  [/美团单车|共享单车/, "transport"],
+  [/\bsteam\b/i, "fun"],
   [/自动售货|售货柜|先购后付|先享后付|便利店|全家|罗森|7-11|零食|饮料/i, "snacks"],
   [/咖啡|奶茶|拿铁|瑞幸|星巴克|蜜雪|喜茶|茶百道|霸王茶姬|古茗|奈雪|coffee|luckin|starbucks/i, "coffee"],
   [/\bapple\b(?!\s*pay\b)|iCloud|App\s*Store|OpenAI|ChatGPT|Claude|GitHub|会员|续费|话费/i, "digital"],
   [/红包|请客|礼物|鲜花|聚餐|转账/, "social"],
   [/地铁|公交|打车|滴滴|铁路|火车|停车|加油|交通|出行|打的/, "transport"],
   [/餐|饭|食堂|面馆|外卖|美团|饿了么|麦当劳|肯德基|汉堡|火锅|小吃|披萨/, "food"],
-  [/药房|药店|医院|诊所|医疗/, "medical"],
   [/书店|文具|学习|办公|教材|课程|打印/, "study"],
   [/电影|影院|游戏|娱乐|演出|KTV/i, "fun"],
   [/超市|日用|水电/, "daily"],
