@@ -8,7 +8,7 @@ import UIKit
 struct ReceiptScanSheet: View {
     let categories: [BuckMeCategory]
     let onPrefill: (GeminiVisionItem) -> Void
-    let onCommitted: (String) -> Void
+    let onCommitted: (String, [TransactionDTO]) -> Void
 
     @Environment(\.modelContext) private var context
     @Environment(\.dismiss) private var dismiss
@@ -20,25 +20,31 @@ struct ReceiptScanSheet: View {
     @State private var lastJPEGData: Data?
     @State private var isRecognizing = false
     @State private var errorMessage: String?
-    @State private var drafts: [DraftScanItem] = []
+    @State private var drafts: [ReceiptDraft] = []
     @State private var selectedIDs: Set<UUID> = []
     @State private var showsGeminiSettings = false
 
-    private struct DraftScanItem: Identifiable {
-        let id = UUID()
-        let item: GeminiVisionItem
+    @State private var work: Task<Void, Never>?
+    @State private var duplicates = Set<UUID>()
+    @State private var warning: String?
+    @State private var confirmDuplicates = false
+    @State private var remember = false
+    @State private var saved = false
+
+    private var selectableIDs: Set<UUID> {
+        Set(drafts.filter { $0.date != nil && !duplicates.contains($0.id) }.map(\.id))
     }
 
     private var categoryByID: [String: BuckMeCategory] {
         Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0) })
     }
 
-    private var selectedDrafts: [DraftScanItem] {
+    private var selectedDrafts: [ReceiptDraft] {
         drafts.filter { selectedIDs.contains($0.id) }
     }
 
     private var allSelected: Bool {
-        !drafts.isEmpty && selectedIDs.count == drafts.count
+        !selectedIDs.isEmpty && selectableIDs.isSubset(of: selectedIDs)
     }
 
     var body: some View {
@@ -95,8 +101,24 @@ struct ReceiptScanSheet: View {
                 }
             }
             .onChange(of: selectedPhoto) { _, item in
+                work?.cancel()
+                lastJPEGData = nil
+                previewImage = nil
+                isRecognizing = false
+                errorMessage = nil
+                warning = nil
+                drafts = []
+                selectedIDs = []
+                duplicates = []
                 guard let item else { return }
-                Task { await loadAndRecognize(item) }
+                work = Task { await loadPhoto(item) }
+            }
+            .onDisappear { work?.cancel() }
+            .alert("仍要记入疑似重复的交易？", isPresented: $confirmDuplicates) {
+                Button("取消", role: .cancel) {}
+                Button("确认这是不同交易") { commitSelected() }
+            } message: {
+                Text("所选记录中有 \(selectedIDs.intersection(duplicates).count) 笔与账本或截图内其他交易的日期、金额、方向和备注相同。")
             }
         }
     }
@@ -142,7 +164,9 @@ struct ReceiptScanSheet: View {
                 HStack(spacing: 12) {
                     Image(uiImage: previewImage)
                         .resizable()
-                        .scaledToFill()
+                        .scaledToFit()
+                        .blur(radius: privacy.hideAmounts ? 15 : 0)
+                        .privacySensitive()
                         .frame(width: 84, height: 112)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay {
@@ -153,7 +177,7 @@ struct ReceiptScanSheet: View {
                         Text(drafts.isEmpty ? "已选好截图" : "识别出 \(drafts.count) 笔交易")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(BuckMeTheme.ink)
-                        Text("自动过滤订单号、优惠原价和地铁线路号，仅保留真实实付/入账金额。")
+                        Text("将发送整张压缩图和分类给 Google Gemini。请先裁掉账号等无关信息。仅选图不会发送。")
                             .font(.caption)
                             .foregroundStyle(BuckMeTheme.muted)
                         PhotosPicker(selection: $selectedPhoto, matching: .images) {
@@ -163,9 +187,12 @@ struct ReceiptScanSheet: View {
                                 .padding(.horizontal, 12).padding(.vertical, 7)
                                 .background(BuckMeTheme.keypadOperator, in: Capsule())
                         }
-                        .disabled(isRecognizing)
                     }
                     Spacer(minLength: 0)
+                }
+                if drafts.isEmpty && !isRecognizing && lastJPEGData != nil && errorMessage == nil {
+                    Button("发送此图给 Gemini 识别") { startRecognition() }
+                        .buttonStyle(.borderedProminent)
                 }
             } else {
                 PhotosPicker(selection: $selectedPhoto, matching: .images) {
@@ -176,7 +203,7 @@ struct ReceiptScanSheet: View {
                         Text("从相册选一张小票 / 账单截图")
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(BuckMeTheme.ink)
-                        Text("支持单笔消费凭证，也支持长截图一次识出多笔流水")
+                        Text("每张最多识别 20 笔，长账单请分段截图")
                             .font(.caption)
                             .foregroundStyle(BuckMeTheme.muted)
                             .multilineTextAlignment(.center)
@@ -230,11 +257,11 @@ struct ReceiptScanSheet: View {
             Text(message)
                 .font(.caption)
                 .foregroundStyle(BuckMeTheme.muted)
-            if let lastJPEGData {
+            if lastJPEGData != nil && drafts.isEmpty {
                 Button {
-                    Task { await recognize(jpegData: lastJPEGData) }
+                    startRecognition()
                 } label: {
-                    Label("重新识别", systemImage: "arrow.clockwise")
+                    Label("重新发送此图识别", systemImage: "arrow.clockwise")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 12).padding(.vertical, 7)
@@ -261,16 +288,24 @@ struct ReceiptScanSheet: View {
             .reduce(Int64(0)) { $0 + $1.item.amountCents }
 
         return VStack(alignment: .leading, spacing: 10) {
+            if let warning { Text(warning).font(.footnote).foregroundStyle(BuckMeTheme.danger) }
+            if !duplicates.isEmpty {
+                Text("有 \(duplicates.count) 笔疑似重复，默认未选。请核对后逐笔勾选。").font(.footnote)
+            }
+            if drafts.contains(where: { $0.date == nil }) {
+                Text("日期不明或在未来的交易不会自动入账，请先选择日期。").font(.footnote)
+            }
+            Toggle("保存后记住已核对的商户分类", isOn: $remember).font(.footnote)
             HStack {
                 Text("识别明细（已选 \(selectedDrafts.count)/\(drafts.count)）")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(BuckMeTheme.ink)
                 Spacer()
-                Button(allSelected ? "取消全选" : "全选") {
+                Button(allSelected ? "取消全选" : "选择已核对项") {
                     if allSelected {
                         selectedIDs.removeAll()
                     } else {
-                        selectedIDs = Set(drafts.map(\.id))
+                        selectedIDs = selectableIDs
                     }
                     HapticChoreographer.shared.play(.categoryDetent)
                 }
@@ -291,7 +326,8 @@ struct ReceiptScanSheet: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(drafts.enumerated()), id: \.element.id) { index, draft in
-                    draftRow(draft)
+                    draftRow(draft).disabled(draft.date == nil)
+                    dateEditor(draft)
                     if index < drafts.count - 1 {
                         Divider().padding(.leading, 48)
                     }
@@ -305,12 +341,12 @@ struct ReceiptScanSheet: View {
         }
     }
 
-    private func draftRow(_ draft: DraftScanItem) -> some View {
+    private func draftRow(_ draft: ReceiptDraft) -> some View {
         let checked = selectedIDs.contains(draft.id)
         let category = categoryByID[draft.item.categoryId]
         let color = category.map { Color(hex: $0.colorHex) } ?? BuckMeTheme.purple
         let isIncome = draft.item.type == .income
-        let title = draft.item.merchant.isEmpty ? (category?.name ?? "未分类") : draft.item.merchant
+        let title = privacy.hideAmounts || draft.item.merchant.isEmpty ? (category?.name ?? "未分类") : draft.item.merchant
 
         return Button {
             if checked {
@@ -338,10 +374,8 @@ struct ReceiptScanSheet: View {
                         Text(category?.name ?? draft.item.categoryId)
                             .font(.caption)
                             .foregroundStyle(BuckMeTheme.muted)
-                        if let day = draft.item.occurredDate, !day.isEmpty {
-                            Text("· \(day)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(BuckMeTheme.muted)
+                        if duplicates.contains(draft.id) {
+                            Text("疑似重复").font(.caption).foregroundStyle(BuckMeTheme.danger)
                         }
                     }
                 }
@@ -357,6 +391,37 @@ struct ReceiptScanSheet: View {
         }
         .buttonStyle(.plain)
         .opacity(checked ? 1 : 0.55)
+    }
+
+    private func dateEditor(_ draft: ReceiptDraft) -> some View {
+        HStack {
+            DatePicker("交易日期", selection: Binding(get: { draft.date ?? .now }, set: { updateDate($0, for: draft) }),
+                       in: ...Date.now, displayedComponents: .date)
+            if draft.date == nil {
+                Button("确认今天") { updateDate(.now, for: draft) }
+            }
+        }
+        .font(.caption).padding(.horizontal, 13).padding(.bottom, 8)
+    }
+
+    private func updateDate(_ date: Date, for draft: ReceiptDraft) {
+        guard let index = drafts.firstIndex(where: { $0.id == draft.id }) else { return }
+        drafts[index].item.occurredDate = ReceiptDraft.dateFormatter().string(from: date)
+        guard refreshDuplicates() else { return }
+        if !duplicates.contains(draft.id) { selectedIDs.insert(draft.id) }
+        else { selectedIDs.remove(draft.id) }
+    }
+
+    private func refreshDuplicates() -> Bool {
+        do {
+            let rows = try context.fetch(FetchDescriptor<BuckMeTransaction>())
+            duplicates = ReceiptDraft.possibleDuplicates(drafts, rows: rows)
+            return true
+        } catch {
+            selectedIDs = []
+            errorMessage = "暂时无法检查重复交易，请稍后重试。"
+            return false
+        }
     }
 
     private var actionBar: some View {
@@ -376,7 +441,7 @@ struct ReceiptScanSheet: View {
                 .buttonStyle(BuckMePressStyle())
 
                 Button {
-                    commitSelected()
+                    reviewSelection()
                 } label: {
                     Text("一键入账")
                         .font(.subheadline.weight(.bold))
@@ -387,7 +452,7 @@ struct ReceiptScanSheet: View {
                 .buttonStyle(BuckMePressStyle())
             } else {
                 Button {
-                    commitSelected()
+                    reviewSelection()
                 } label: {
                     Label("批量记入 \(selectedDrafts.count) 笔账", systemImage: "checkmark.circle.fill")
                         .font(.headline)
@@ -402,99 +467,65 @@ struct ReceiptScanSheet: View {
         .background(.ultraThinMaterial)
     }
 
-    private func loadAndRecognize(_ item: PhotosPickerItem) async {
-        errorMessage = nil
-        drafts = []
-        selectedIDs = []
+    private func loadPhoto(_ item: PhotosPickerItem) async {
         do {
-            guard let rawData = try await item.loadTransferable(type: Data.self),
-                  let image = UIImage(data: rawData),
-                  let jpeg = Self.compressedJPEG(from: image) else {
+            let rawData = try await item.loadTransferable(type: Data.self)
+            guard !Task.isCancelled, item == selectedPhoto else { return }
+            guard let rawData, let image = UIImage(data: rawData), let jpeg = Self.compressedJPEG(from: image) else {
                 errorMessage = "没能读取这张图片，请换一张再试。"
                 return
             }
             previewImage = image
             lastJPEGData = jpeg
-            await recognize(jpegData: jpeg)
         } catch {
-            errorMessage = "读取相册图片失败：\(error.localizedDescription)"
+            guard !Task.isCancelled, item == selectedPhoto else { return }
+            errorMessage = "读取相册图片失败，请换一张再试。"
         }
     }
 
-    private func recognize(jpegData: Data) async {
-        guard !isRecognizing else { return }
+    private func startRecognition() {
+        guard let jpeg = lastJPEGData, !isRecognizing else { return }
+        work?.cancel()
         isRecognizing = true
         errorMessage = nil
-        defer { isRecognizing = false }
-
-        switch await GeminiClassifier.recognizeImage(jpegData: jpegData, categories: categories) {
-        case let .success(recognized):
-            let mapped = recognized.map { DraftScanItem(item: $0) }
-            drafts = mapped
-            selectedIDs = Set(mapped.map(\.id))
-            HapticChoreographer.shared.play(.categoryDetent)
-        case let .failure(failure):
-            errorMessage = failure.localizedDescription
+        work = Task {
+            let result = await GeminiClassifier.recognizeImage(jpegData: jpeg, categories: categories)
+            guard !Task.isCancelled else { return }
+            isRecognizing = false
+            switch result {
+            case let .success(recognized):
+                drafts = recognized.items.map { ReceiptDraft(item: $0) }
+                var messages: [String] = []
+                if recognized.mayBeTruncated { messages.append("已达 20 笔上限，可能仍有遗漏。请核对并分段识别。") }
+                if recognized.skipped > 0 { messages.append("有 \(recognized.skipped) 条未能导入，请对照原图核对。") }
+                warning = messages.isEmpty ? nil : messages.joined(separator: "\n")
+                if refreshDuplicates() { selectedIDs = selectableIDs }
+                HapticChoreographer.shared.play(.categoryDetent)
+            case let .failure(failure):
+                errorMessage = failure.localizedDescription
+            }
         }
+    }
+
+    private func reviewSelection() {
+        guard refreshDuplicates() else { return }
+        if selectedIDs.isDisjoint(with: duplicates) { commitSelected() }
+        else { confirmDuplicates = true }
     }
 
     private func commitSelected() {
-        let chosen = selectedDrafts.map(\.item)
-        guard !chosen.isEmpty else { return }
-
-        for item in chosen {
-            let occurredAt = Self.parseOccurredDate(item.occurredDate)
-            let row = BuckMeTransaction(
-                typeRaw: item.type.rawValue,
-                amountCents: item.amountCents,
-                categoryId: item.categoryId,
-                note: item.merchant,
-                sourceRaw: "shortcut_ocr",
-                occurredAt: occurredAt
-            )
-            context.insert(row)
-            if !item.merchant.isEmpty {
-                MerchantCategoryMemory.learn(merchantOrNote: item.merchant, categoryId: item.categoryId, type: item.type)
-            }
-        }
-
+        let chosen = selectedDrafts
+        guard !chosen.isEmpty, !saved else { return }
         do {
-            try LedgerBook.save(context)
+            let batch = try ReceiptImport.save(chosen, categories: categories, in: context, remember: remember)
+            saved = true
+            let allIncome = chosen.allSatisfy { $0.item.type == .income }
+            HapticChoreographer.shared.play(allIncome ? .incomeConfirm : .expenseConfirm)
+            onCommitted("识图已记 \(batch.count) 笔", batch)
+            dismiss()
         } catch {
-            errorMessage = "入账保存失败，请再试一次。"
-            return
+            errorMessage = (error as? ReceiptImport.Issue)?.localizedDescription ?? "入账保存失败，请再试一次。"
         }
-
-        let allIncome = chosen.allSatisfy { $0.type == .income }
-        HapticChoreographer.shared.play(allIncome ? .incomeConfirm : .expenseConfirm)
-        let summary: String
-        if chosen.count == 1, let first = chosen.first {
-            let signed = CurrencyFormat.groupedYuan(first.type == .income ? first.amountCents : -first.amountCents, signed: true)
-            let name = categoryByID[first.categoryId]?.name ?? "已归类"
-            summary = "识图已记 \(signed) · \(name)"
-        } else {
-            summary = "已批量识图记入 \(chosen.count) 笔账"
-        }
-        onCommitted(summary)
-        dismiss()
-    }
-
-    static func parseOccurredDate(_ text: String?) -> Date {
-        guard let text else { return .now }
-        let parts = text.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "-")
-        guard parts.count == 3,
-              let year = Int(parts[0]),
-              let month = Int(parts[1]),
-              let day = Int(parts[2]) else { return .now }
-        var comps = DateComponents()
-        comps.calendar = Calendar.current
-        comps.year = year
-        comps.month = month
-        comps.day = day
-        comps.hour = 12
-        comps.minute = 0
-        guard let parsed = Calendar.current.date(from: comps) else { return .now }
-        return Calendar.current.isDateInToday(parsed) ? .now : parsed
     }
 
     private static func compressedJPEG(from image: UIImage, maxSide: CGFloat = 1400, quality: CGFloat = 0.82) -> Data? {

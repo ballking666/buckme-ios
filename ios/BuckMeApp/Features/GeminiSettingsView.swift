@@ -18,7 +18,7 @@ struct GeminiSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("启用 Gemini 兜底分类", isOn: $settings.enabled)
+                Toggle("快捷指令使用 Gemini 补充分类", isOn: $settings.enabled)
                     .disabled(!settings.isConfigured)
                 Picker("模型", selection: $settings.model) {
                     ForEach(GeminiModel.allCases, id: \.self) { model in Text(model.title).tag(model) }
@@ -35,7 +35,7 @@ struct GeminiSettingsView: View {
                 .buttonStyle(.borderless)
                 if let keyMessage { Text(keyMessage).font(.footnote) }
             } footer: {
-                Text("密钥只保存在本机钥匙串，仅在本地规则拿不准或归入「其他」时调用。")
+                Text("保存密钥不会开启自动识别。开启后，快捷指令在分类不明时会向 Google 发送凭证文字和分类。下方手动测试和扫图需单独发起。服务器的 Gemini 由服务器独立配置。")
             }
             .disabled(testing)
             Section("试识别一张凭证") {
@@ -43,7 +43,7 @@ struct GeminiSettingsView: View {
                     .accessibilityLabel("凭证文字").disabled(testing)
                 Button { Task { await testReceipt() } } label: {
                     HStack {
-                        Text(testing ? "正在识别…" : "保存并测试识别")
+                        Text(testing ? "正在识别…" : "保存并发送上方文字测试")
                         if testing {
                             Spacer()
                             ProgressView()

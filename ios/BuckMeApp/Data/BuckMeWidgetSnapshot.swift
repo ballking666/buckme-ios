@@ -39,7 +39,7 @@ enum BuckMeLedgerService {
     }
 }
 
-struct BuckMeWidgetSnapshot: Codable {
+struct BuckMeWidgetSnapshot: Codable, Equatable {
     var todayExpenseCents: Int64
     var monthExpenseCents: Int64
     var budgetCents: Int64
@@ -52,10 +52,23 @@ struct BuckMeWidgetSnapshot: Codable {
 
     private static let suite = "group.com.ballking666.buckme"
     private static let key = "buckme.widget.snapshot"
-    private static var defaults: UserDefaults {
+    private static let hiddenKey = "buckme.widget.hideAmounts"
+    private static var defaults: UserDefaults? {
         guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suite) != nil,
-              let shared = UserDefaults(suiteName: suite) else { return .standard }
+              let shared = UserDefaults(suiteName: suite) else { return nil }
         return shared
+    }
+
+    static var hasSharedContainer: Bool { defaults != nil }
+    static var sharedIsPrivate: Bool { (defaults?.object(forKey: hiddenKey) as? Bool) ?? true }
+
+    @discardableResult
+    static func setSharedPrivacy(_ hidden: Bool) -> Bool {
+        guard let store = defaults else { return false }
+        let changed = (store.object(forKey: hiddenKey) as? Bool) != hidden
+        store.set(hidden, forKey: hiddenKey)
+        if hidden { store.removeObject(forKey: key) }
+        return changed
     }
 
     init(todayExpenseCents: Int64, monthExpenseCents: Int64, budgetCents: Int64,
@@ -108,12 +121,23 @@ struct BuckMeWidgetSnapshot: Codable {
                                         cycleStartDay: cycleStartDay, calendar: calendar)
     }
 
-    func saveShared() {
-        if let data = try? JSONEncoder().encode(self) { Self.defaults.set(data, forKey: Self.key) }
+    func hasSameContent(as previous: Self, calendar: Calendar = .current) -> Bool {
+        guard calendar.isDate(updatedAt, inSameDayAs: previous.updatedAt) else { return false }
+        var copy = previous
+        copy.updatedAt = updatedAt
+        return self == copy
+    }
+
+    @discardableResult
+    func saveShared() -> Bool {
+        guard let store = Self.defaults, !Self.sharedIsPrivate, !hasSameContent(as: Self.loadShared()),
+              let data = try? JSONEncoder().encode(self) else { return false }
+        store.set(data, forKey: Self.key)
+        return true
     }
 
     static func loadShared() -> BuckMeWidgetSnapshot {
-        if let data = defaults.data(forKey: key),
+        if !sharedIsPrivate, let data = defaults?.data(forKey: key),
            let saved = try? JSONDecoder().decode(Self.self, from: data) { return saved }
         return Self(todayExpenseCents: 0, monthExpenseCents: 0, budgetCents: 300_000,
                     macFundCents: 0, vaultGoalCents: 2_500_000, vaultGoalName: "储备金库",

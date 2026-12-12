@@ -1,15 +1,22 @@
 import Combine
 import Foundation
 import LocalAuthentication
+import SwiftData
+import WidgetKit
 
 @MainActor
 final class PrivacyManager: ObservableObject {
     static let shared = PrivacyManager()
     private static let key = "buckme.privacy.hideOnLaunch"
     private let defaults: UserDefaults
-    @Published var hideAmounts: Bool
+    @Published var hideAmounts: Bool {
+        didSet { if defaults === UserDefaults.standard { Self.updateWidgetPrivacy() } }
+    }
     @Published var hideOnLaunch: Bool {
-        didSet { defaults.set(hideOnLaunch, forKey: Self.key) }
+        didSet {
+            defaults.set(hideOnLaunch, forKey: Self.key)
+            if defaults === UserDefaults.standard { Self.updateWidgetPrivacy() }
+        }
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -25,6 +32,16 @@ final class PrivacyManager: ObservableObject {
     }
 
     func mask(_ text: String) -> String { hideAmounts ? "¥****" : text }
+
+    static func updateWidgetPrivacy() {
+        let hidden = shared.hideAmounts || shared.hideOnLaunch || AppLockManager.shared.lockEnabled
+        guard BuckMeWidgetSnapshot.setSharedPrivacy(hidden) else { return }
+        if !hidden, let context = LedgerBook.appContainer?.mainContext {
+            LedgerBook.refreshSnapshot(in: context)
+        } else {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+    }
 }
 
 @MainActor
@@ -35,7 +52,10 @@ final class AppLockManager: ObservableObject {
     private var activeContext: LAContext?
 
     @Published private(set) var lockEnabled: Bool {
-        didSet { defaults.set(lockEnabled, forKey: Self.key) }
+        didSet {
+            defaults.set(lockEnabled, forKey: Self.key)
+            if defaults === UserDefaults.standard { PrivacyManager.updateWidgetPrivacy() }
+        }
     }
     @Published private(set) var isLocked: Bool
     @Published private(set) var authError: String?
@@ -56,6 +76,14 @@ final class AppLockManager: ObservableObject {
     func authenticate() async -> Bool {
         guard lockEnabled && isLocked else { return true }
         return await verifyOwner(enabling: false)
+    }
+
+    // A background intent must not change the foreground app's lock state.
+    func authorizeShortcut() async -> Bool {
+        guard lockEnabled else { return true }
+        let context = LAContext()
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { return false }
+        return (try? await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "允许快捷指令访问 buckme 账本")) == true
     }
 
     func setLockEnabled(_ enabled: Bool) async -> Bool {

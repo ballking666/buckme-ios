@@ -29,6 +29,7 @@ struct QuickLogView: View {
     private struct Notice: Identifiable {
         let id = UUID()
         let text: String
+        var batch: [TransactionDTO] = []
     }
 
     private var choices: [BuckMeCategory] {
@@ -83,7 +84,13 @@ struct QuickLogView: View {
             }
             .overlay(alignment: .top) {
                 if let notice {
-                    Text(notice.text)
+                    HStack {
+                        Text(notice.text)
+                        if !notice.batch.isEmpty {
+                            Button("撤销") { undoImport(notice.batch) }
+                                .foregroundStyle(.white).underline().frame(minHeight: 44)
+                        }
+                    }
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 16).padding(.vertical, 10)
                         .foregroundStyle(BuckMeTheme.canvas)
@@ -91,12 +98,12 @@ struct QuickLogView: View {
                         .padding(.top, 4)
                         .id(notice.id)
                         .transition(.move(edge: .top).combined(with: .opacity))
-                        .allowsHitTesting(false)
+                        .allowsHitTesting(!notice.batch.isEmpty)
                 }
             }
             .task(id: notice?.id) {
-                guard notice != nil else { return }
-                do { try await Task.sleep(for: .seconds(2.5)) } catch { return }
+                guard let current = notice else { return }
+                do { try await Task.sleep(for: .seconds(current.batch.isEmpty ? 2.5 : 12)) } catch { return }
                 withAnimation { notice = nil }
             }
             .sheet(isPresented: $showsSettings) { NavigationStack { SettingsView() } }
@@ -104,9 +111,9 @@ struct QuickLogView: View {
                 ReceiptScanSheet(
                     categories: categories,
                     onPrefill: applyVisionItem,
-                    onCommitted: { message in
+                    onCommitted: { message, batch in
                         withAnimation(.easeOut(duration: 0.18)) {
-                            notice = Notice(text: message)
+                            notice = Notice(text: message, batch: batch)
                         }
                     }
                 )
@@ -393,12 +400,19 @@ struct QuickLogView: View {
         HapticChoreographer.shared.play(.categoryDetent)
     }
 
+    private func undoImport(_ batch: [TransactionDTO]) {
+        do {
+            try ReceiptImport.undo(batch, in: context)
+            notice = Notice(text: "已撤销本批识图记录")
+        } catch { notice = Notice(text: "无法撤销，请在账单核对") }
+    }
+
     private func applyVisionItem(_ item: GeminiVisionItem) {
+        guard let parsedDate = ReceiptDraft.confirmedDate(item.occurredDate) else { return }
         type = item.type
         categoryID = item.categoryId
         note = item.merchant
         engine.expression = Self.cleanExpression(from: item.amountCents)
-        let parsedDate = ReceiptScanSheet.parseOccurredDate(item.occurredDate)
         customDate = Calendar.current.isDateInToday(parsedDate) ? nil : parsedDate
         withAnimation(.easeOut(duration: 0.18)) {
             notice = Notice(text: "已回填识图结果，核对后点「记一笔」")

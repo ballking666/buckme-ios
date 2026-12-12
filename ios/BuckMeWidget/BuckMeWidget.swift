@@ -12,7 +12,7 @@ private struct LedgerEntry: TimelineEntry {
     var month: Int64 {
         snapshot.monthExpense(on: date)
     }
-    var budgetProgress: Double { min(1, max(0, Double(month) / Double(max(1, snapshot.budgetCents)))) }
+    var budgetProgress: Double { snapshot.budgetCents > 0 ? min(1, max(0, Double(month) / Double(snapshot.budgetCents))) : 0 }
     var vaultGoal: Int64 { max(10_000, snapshot.vaultGoalCents) }
     var vaultProgress: Double { min(1, max(0, Double(snapshot.macFundCents) / Double(vaultGoal))) }
 }
@@ -47,7 +47,28 @@ private struct LedgerWidgetView: View {
 
     var body: some View {
         Group {
-            switch family {
+            if entry.snapshot.updatedAt == .distantPast {
+                let hidden = BuckMeWidgetSnapshot.hasSharedContainer && BuckMeWidgetSnapshot.sharedIsPrivate
+                VStack(spacing: 5) {
+                    Image(systemName: hidden ? "lock.fill" : "arrow.clockwise")
+                    if family != .accessoryCircular {
+                        Text(hidden ? "金额已隐藏" : "待更新").font(.caption.bold())
+                        Text("打开 buckme").font(.caption2)
+                    }
+                }
+                .foregroundStyle(family == .systemSmall && showsBackground ? Color.white : Color.primary)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(hidden ? "金额已隐藏，打开 buckme" : "账本待更新，打开 buckme")
+            } else {
+                ledger.privacySensitive()
+            }
+        }
+        .widgetURL(URL(string: "buckme://quick-add"))
+        .containerBackground(for: .widget) { background }
+    }
+
+    @ViewBuilder private var ledger: some View {
+        switch family {
             case .accessoryCircular:
                 Gauge(value: entry.budgetProgress) {
                     Text("记一笔")
@@ -63,10 +84,10 @@ private struct LedgerWidgetView: View {
                 }
             case .systemMedium: medium
             default: small
-            }
         }
-        .widgetURL(URL(string: "buckme://quick-add"))
-        .containerBackground(for: .widget) {
+    }
+
+    @ViewBuilder private var background: some View {
             if family == .systemSmall {
                 BuckMeTheme.heroGradient
                     .overlay(alignment: .bottomTrailing) {
@@ -76,7 +97,6 @@ private struct LedgerWidgetView: View {
             } else {
                 BuckMeTheme.canvas
             }
-        }
     }
 
     private func brand(_ color: Color) -> some View {
@@ -129,13 +149,13 @@ private struct LedgerWidgetView: View {
                         .font(.caption2.weight(.semibold).monospacedDigit())
                         .foregroundStyle(pace.isAheadOfPace ? BuckMeTheme.danger : BuckMeTheme.purpleDark)
                         .lineLimit(1).minimumScaleFactor(0.65)
+                    ProgressView(value: entry.budgetProgress)
+                        .tint(entry.month > entry.snapshot.budgetCents ? BuckMeTheme.danger : BuckMeTheme.purple)
+                    Text("\(CurrencyFormat.shortYuan(entry.month)) / \(CurrencyFormat.shortYuan(entry.snapshot.budgetCents))")
+                        .font(.caption2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.65)
                 } else {
-                    Text("本月预算").font(.caption2.weight(.semibold)).foregroundStyle(BuckMeTheme.muted)
+                    Text("未设预算").font(.caption2.weight(.semibold)).foregroundStyle(BuckMeTheme.muted)
                 }
-                ProgressView(value: entry.budgetProgress)
-                    .tint(entry.month > entry.snapshot.budgetCents ? BuckMeTheme.danger : BuckMeTheme.purple)
-                Text("\(CurrencyFormat.shortYuan(entry.month)) / \(CurrencyFormat.shortYuan(entry.snapshot.budgetCents))")
-                    .font(.caption2.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.65)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             BuckMeHeroCard(padding: 12) {

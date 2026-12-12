@@ -110,6 +110,12 @@ enum LedgerBook {
         return income - tutoringAllocated - total(.expense, in: actual) - total(.vaultIn, in: actual) + total(.vaultOut, in: actual)
     }
 
+    static func contains(id: String, in context: ModelContext) throws -> Bool {
+        var descriptor = FetchDescriptor<BuckMeTransaction>(predicate: #Predicate { $0.id == id })
+        descriptor.fetchLimit = 1
+        return try !context.fetch(descriptor).isEmpty
+    }
+
     static func record(_ type: BuckMeTxType, cents: Int64, categoryID: String, note: String,
                        source: String = "manual", date: Date = .now,
                        in context: ModelContext, sync: Bool = true, id: String = UUID().uuidString) throws {

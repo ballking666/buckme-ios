@@ -27,8 +27,8 @@ struct BuckMeApp: App {
                     .allowsHitTesting(!covered)
                     .background { AppLockCover(covered: covered) }
                     .task {
+                        PrivacyManager.updateWidgetPrivacy()
                         BuckMeLedgerService.seedDefaultCategoriesIfNeeded(in: container.mainContext)
-                        HapticChoreographer.shared.prepare()
                     }
                     .onChange(of: scenePhase, initial: true) { _, phase in
                         if phase == .active {
@@ -43,11 +43,6 @@ struct BuckMeApp: App {
                                 autoUnlockOnReturn = true
                                 lock.lockIfEnabled()
                             }
-                        }
-                    }
-                    .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave).receive(on: RunLoop.main)) { _ in
-                        if let rows = try? container.mainContext.fetch(FetchDescriptor<BuckMeTransaction>()) {
-                            SyncManager.shared.refreshWidget(transactions: rows)
                         }
                     }
                     .onOpenURL { url in

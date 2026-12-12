@@ -1,4 +1,5 @@
 import AppIntents
+import CryptoKit
 import Foundation
 import SwiftData
 
@@ -6,14 +7,18 @@ struct QuickLogExpenseIntent: AppIntent {
     static var title: LocalizedStringResource = "记一笔（自动识别收支）"
     static var description = IntentDescription("自动识别付款或收款截图里的金额、收支方向与分类。没网也能记。")
     static var openAppWhenRun: Bool = false
+    static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
 
     @Parameter(title: "金额（元）") var amountYuan: Double?
     @Parameter(title: "商户或备注") var note: String?
     @Parameter(title: "分类") var categoryName: String?
     @Parameter(title: "原始识别文本") var rawText: String?
+    @Parameter(title: "提交编号（同一笔重试请沿用）") var submissionID: String?
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard await AppLockManager.shared.authorizeShortcut() else { throw QuickLogError.locked }
+        PrivacyManager.updateWidgetPrivacy()
         let raw = rawText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let memo = note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let source = raw.isEmpty && amountYuan != nil ? "apple_pay" : "shortcut_ocr"
@@ -31,6 +36,10 @@ struct QuickLogExpenseIntent: AppIntent {
                 .filter { !$0.isArchived && ($0.kindRaw == "expense" || $0.kindRaw == "income") }
         } catch { throw QuickLogError.store }
 
+        let requestID = Self.recordID(submissionID)
+        if let requestID, try LedgerBook.contains(id: requestID, in: container.mainContext) {
+            return .result(dialog: "这笔提交已处理，没有重复记账。")
+        }
         var ai: GeminiReceiptResult?
         if !raw.isEmpty && requested.isEmpty && parsed.needsAI && GeminiSettings.shared.isActive,
            let knownCents = amountYuan.flatMap(Self.cents(from:)) ?? parsed.amountCents,
@@ -78,14 +87,41 @@ struct QuickLogExpenseIntent: AppIntent {
             cents = amount
         }
         let merchant = ai.flatMap { $0.merchant.isEmpty ? nil : $0.merchant } ?? parsed.merchant
+        let savedNote = memo.isEmpty ? merchant : memo
+        if requestID == nil, try Self.isRecentDuplicate(type: txType, cents: cents, note: savedNote,
+                                                        in: container.mainContext) {
+            try await requestConfirmation(result: .result(dialog: "刚刚有一笔相同收支。确认是另一笔交易，仍要记入吗？"))
+        }
         do {
+            if let requestID, try LedgerBook.contains(id: requestID, in: container.mainContext) {
+                return .result(dialog: "这笔提交已处理，没有重复记账。")
+            }
             try LedgerBook.record(txType, cents: cents, categoryID: category.id,
-                                  note: memo.isEmpty ? merchant : memo, source: source,
-                                  in: container.mainContext, sync: false)
+                                  note: savedNote, source: source, in: container.mainContext,
+                                  sync: false, id: requestID ?? UUID().uuidString)
         } catch { throw QuickLogError.store }
         HapticChoreographer.shared.play(txType == .income ? .incomeConfirm : .expenseConfirm)
+        if PrivacyManager.shared.hideAmounts { return .result(dialog: "buckme · 已记一笔。") }
         let amount = CurrencyFormat.yuan(txType == .income ? cents : -cents, signed: true)
         return .result(dialog: "buckme · 已记 \(amount)（\(category.name)）")
+    }
+
+    static func recordID(_ value: String?) -> String? {
+        guard let key = value?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
+        return "quick-" + SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    @MainActor
+    static func isRecentDuplicate(type: BuckMeTxType, cents: Int64, note: String, in context: ModelContext,
+                                  now: Date = .now) throws -> Bool {
+        let start = now.addingTimeInterval(-90)
+        let kind = type.rawValue
+        var query = FetchDescriptor<BuckMeTransaction>(predicate: #Predicate {
+            $0.deletedAt == nil && $0.occurredAt >= start && $0.occurredAt <= now
+                && $0.typeRaw == kind && $0.amountCents == cents && $0.note == note
+        })
+        query.fetchLimit = 1
+        return try !context.fetch(query).isEmpty
     }
 
     static func cents(from yuan: Double) -> Int64? {
@@ -100,10 +136,11 @@ struct QuickLogExpenseIntent: AppIntent {
 }
 
 private enum QuickLogError: LocalizedError {
-    case store, read, noCategories
+    case store, read, noCategories, locked
 
     var errorDescription: String? {
         switch self {
+        case .locked: return "未通过验证。请解锁 buckme 后再试。"
         case .store: return "这笔没存上，请打开 buckme 看看账本"
         case .read: return "暂时读不到账本，请打开 buckme 再试一次"
         case .noCategories: return "先在 buckme 的分类管理里启用对应的分类"
@@ -123,9 +160,13 @@ private func shortcutContainer() throws -> ModelContainer {
 struct CheckBudgetPaceIntent: AppIntent {
     static var title: LocalizedStringResource = "查今天还能花多少"
     static var openAppWhenRun: Bool = false
+    static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard await AppLockManager.shared.authorizeShortcut() else { throw QuickLogError.locked }
+        PrivacyManager.updateWidgetPrivacy()
+        guard !PrivacyManager.shared.hideAmounts else { return .result(dialog: "金额已隐藏，请打开 buckme 查看。") }
         let config = SyncConfig.load()
         let now = Date.now
         let cycle = BillingCycle.interval(containing: now, startDay: config.cycleStartDay)
@@ -150,12 +191,15 @@ struct CheckBudgetPaceIntent: AppIntent {
 struct DepositToVaultIntent: AppIntent {
     static var title: LocalizedStringResource = "往金库存一笔"
     static var openAppWhenRun: Bool = false
+    static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
 
     @Parameter(title: "存入金额（元）") var amountYuan: Double
     @Parameter(title: "备注") var note: String?
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard await AppLockManager.shared.authorizeShortcut() else { throw QuickLogError.locked }
+        PrivacyManager.updateWidgetPrivacy()
         guard let cents = QuickLogExpenseIntent.cents(from: amountYuan) else {
             throw $amountYuan.needsValueError("金额得大于零，按元再填一次")
         }
@@ -174,6 +218,7 @@ struct DepositToVaultIntent: AppIntent {
         } catch { throw QuickLogError.store }
         HapticChoreographer.shared.play(.vaultLockSnap)
         let amount = CurrencyFormat.groupedYuan(cents)
+        if PrivacyManager.shared.hideAmounts { return .result(dialog: "buckme · 已存入金库。") }
         let total = CurrencyFormat.groupedYuan(newBalance)
         return .result(dialog: "buckme · 已向金库锁入 \(amount)，当前金库余额 \(total)。")
     }

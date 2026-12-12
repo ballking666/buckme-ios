@@ -105,8 +105,6 @@ struct LedgerView: View {
         let rows = LedgerBook.monthRows(transactions, containing: month)
         let byID = Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0) })
         let matches = filteredRows(in: rows, categories: byID)
-        let days = groups(in: matches)
-        let sortedByAmount = matches.sorted { $0.amountCents == $1.amountCents ? $0.occurredAt > $1.occurredAt : $0.amountCents > $1.amountCents }
         let expenses = rows.filter { $0.typeRaw == BuckMeTxType.expense.rawValue }
         let slices = expenseSlices(expenses, categories: byID)
         let cycleTitle = BillingCycle.title(for: interval, startDay: sync.config.cycleStartDay)
@@ -114,30 +112,14 @@ struct LedgerView: View {
             List {
                 Group {
                     statement(rows).padding(.top, 4).padding(.bottom, 12)
-                    LedgerChart(rows: rows, slices: slices, interval: interval, filterID: $filterID,
+                    LedgerChart(rows: chartMode == .trend ? matches : rows, slices: slices, interval: interval, filterID: $filterID,
                                 mode: $chartMode, selectedDay: $selectedDay, onBackfillDate: onBackfillDate, privacy: privacy)
                         .padding(.bottom, 12)
                     searchBar.padding(.bottom, 8)
-                    filterAndSortStrip.padding(.bottom, 12)
-                    if sortOrder == .amount {
-                        if !sortedByAmount.isEmpty {
-                            amountSortHeader(count: sortedByAmount.count)
-                            ForEach(sortedByAmount, id: \.id) { row in
-                                dayRow(row, category: byID[row.categoryId], last: row.id == sortedByAmount.last?.id, showDate: true)
-                            }
-                        }
-                    } else {
-                        ForEach(days) { day in
-                            dayHeader(day)
-                            ForEach(day.rows, id: \.id) { row in
-                                dayRow(row, category: byID[row.categoryId], last: row.id == day.rows.last?.id)
-                            }
-                        }
-                    }
-                    if matches.isEmpty {
-                        let emptyTitle = search.isEmpty && filterID == nil && rowFilter == .all ? "这个月还没开账" : "没找到这笔账"
-                        ContentUnavailableView(selectedDay == nil ? emptyTitle : "这天没有流水", systemImage: "list.bullet.rectangle")
-                    }
+                    filterAndSortStrip.padding(.bottom, 6)
+                    Text("列表与 CSV 共 \(matches.count) 笔 · 战报按全周期统计")
+                        .font(.caption).foregroundStyle(BuckMeTheme.muted).padding(.bottom, 10)
+                    matchingRows(matches, byID: byID)
                     Color.clear.frame(height: 28).accessibilityHidden(true)
                 }
                 .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
@@ -150,35 +132,19 @@ struct LedgerView: View {
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("月度对账单")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    ShareLink(
-                        item: LedgerCSVTransfer(
-                            filename: "buckme-\(cycleTitle.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: " ", with: "")).csv",
-                            csv: LedgerCSVExporter.export(transactions: matches, categories: categories)
-                        ),
-                        preview: SharePreview("buckme \(cycleTitle) 对账单.csv")
-                    ) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .disabled(matches.isEmpty)
-                    .accessibilityLabel("导出当前账单 CSV")
-                    Button {
-                        HapticChoreographer.shared.play(.categoryDetent)
-                        showsReport = true
-                    } label: {
-                        Label("战报", systemImage: "photo.on.rectangle.angled")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .accessibilityLabel("生成月度战报图")
-                }
+            .toolbar { exportTools(matches: matches, cycleTitle: cycleTitle) }
+            .onChange(of: rowFilter) { _, value in
+                if value == .income || value == .tutoring { filterID = nil }
+            }
+            .onChange(of: filterID) { _, value in
+                if value != nil { rowFilter = .expense }
             }
             .onChange(of: slices.map(\.id)) { _, ids in
                 if let filterID, !ids.contains(filterID) { self.filterID = nil }
             }
             .onChange(of: chartMode) { _, mode in
-                if mode == .calendar { filterID = nil } else { selectedDay = nil }
+                if mode == .calendar { filterID = nil; rowFilter = .all }
+                else { selectedDay = nil }
             }
             .onChange(of: selectedDay) { _, day in
                 if day != nil { search = "" }
@@ -221,6 +187,51 @@ struct LedgerView: View {
         }
     }
 
+    @ViewBuilder
+    private func matchingRows(_ matches: [BuckMeTransaction], byID: [String: BuckMeCategory]) -> some View {
+        if matches.isEmpty {
+            let filtered = selectedDay != nil || !search.isEmpty || filterID != nil || rowFilter != .all
+            ContentUnavailableView(filtered ? "没有符合筛选条件的流水" : "本周期还没开账", systemImage: "list.bullet.rectangle")
+            if filtered {
+                Button("清除全部筛选") { selectedDay = nil; search = ""; filterID = nil; rowFilter = .all }
+            }
+        } else if sortOrder == .amount {
+            let sorted = matches.sorted { lhs, rhs in
+                lhs.amountCents == rhs.amountCents ? lhs.occurredAt > rhs.occurredAt : lhs.amountCents > rhs.amountCents
+            }
+            amountSortHeader(count: sorted.count)
+            ForEach(sorted, id: \.id) { row in
+                dayRow(row, category: byID[row.categoryId], last: row.id == sorted.last?.id, showDate: true)
+            }
+        } else {
+            ForEach(groups(in: matches)) { day in
+                dayHeader(day)
+                ForEach(day.rows, id: \.id) { row in
+                    dayRow(row, category: byID[row.categoryId], last: row.id == day.rows.last?.id)
+                }
+            }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func exportTools(matches: [BuckMeTransaction], cycleTitle: String) -> some ToolbarContent {
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            let filename = "buckme-" + ReceiptDraft.dateFormatter().string(from: interval.start) + ".csv"
+            ShareLink(item: LedgerCSVTransfer(filename: filename, csv: {
+                LedgerCSVExporter.export(transactions: matches, categories: categories)
+            }), preview: SharePreview("buckme \(cycleTitle) · 当前 \(matches.count) 笔.csv")) {
+                Label("CSV \(matches.count) 笔", systemImage: "square.and.arrow.up")
+            }
+            .disabled(matches.isEmpty || privacy.hideAmounts)
+            .accessibilityLabel("导出当前筛选的 \(matches.count) 笔 CSV")
+            Button {
+                HapticChoreographer.shared.play(.categoryDetent)
+                showsReport = true
+            } label: { Label("全周期战报", systemImage: "photo.on.rectangle.angled") }
+            .accessibilityLabel("生成全周期战报图，忽略列表筛选")
+        }
+    }
+
     private func statement(_ rows: [BuckMeTransaction]) -> some View {
         let expense = LedgerBook.total(.expense, in: rows)
         let income = LedgerBook.total(.income, in: rows)
@@ -258,9 +269,15 @@ struct LedgerView: View {
                 }
                 .padding(9).background(.black.opacity(0.16), in: RoundedRectangle(cornerRadius: 10))
                 HStack(spacing: 8) {
-                    Text("月预算 \(privacy.mask(CurrencyFormat.shortYuan(budget)))").font(.caption2.weight(.medium))
-                    BuckMeHeroMeter(value: Double(expense) / Double(max(1, budget)),
-                                    color: risk.mood == .hopeful ? .white : Color(hex: "#FFE2A1"))
+                    if !BillingCycle.contains(.now, in: interval) { Text("历史预算未留档").font(.caption) }
+                    else if budget == 0 { Text("未设预算").font(.caption) }
+                    else {
+                        Text("月预算 \(privacy.mask(CurrencyFormat.shortYuan(budget)))").font(.caption2.weight(.medium))
+                        if !privacy.hideAmounts {
+                            BuckMeHeroMeter(value: Double(expense) / Double(budget),
+                                            color: risk.mood == .hopeful ? .white : Color(hex: "#FFE2A1"))
+                        }
+                    }
                 }
                 if budget > 0 && BillingCycle.contains(.now, in: interval) {
                     let pace = BuckMeLedgerService.safeToSpend(
@@ -651,6 +668,7 @@ private struct LedgerChart: View {
                         Text("补记这天").foregroundStyle(.white).padding(.horizontal, 10).padding(.vertical, 7)
                             .background(BuckMeTheme.heroGradient, in: Capsule())
                     }
+                    .disabled(day.id > .now)
                 }
                 .font(.caption.weight(.semibold)).buttonStyle(.plain)
             }
@@ -801,14 +819,15 @@ private struct LedgerEditView: View {
 
 private struct LedgerCSVTransfer: Transferable {
     let filename: String
-    let csv: String
+    let csv: @MainActor @Sendable () -> String
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .commaSeparatedText) { (item: LedgerCSVTransfer) in
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let url = folder.appendingPathComponent(item.filename)
-            try Data(item.csv.utf8).write(to: url, options: .atomic)
+            let text = await item.csv()
+            try Data(text.utf8).write(to: url, options: .atomic)
             return SentTransferredFile(url)
         }
     }

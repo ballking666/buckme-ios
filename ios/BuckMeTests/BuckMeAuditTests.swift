@@ -5,6 +5,80 @@ import XCTest
 
 final class BuckMeAuditTests: XCTestCase {
     @MainActor
+    func testScanRetryFailureMemoryAndBatchUndo() throws {
+        let store = try ModelContainer(for: BuckMeTransaction.self, BuckMeCategory.self,
+                                       configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = store.mainContext
+        let food = BuckMeCategory(id: "food", name: "餐饮", icon: "fork.knife", kindRaw: "expense")
+        let previous = BuckMeTransaction(typeRaw: "expense", amountCents: 123, categoryId: "food", note: "店甲")
+        context.insert(previous)
+        context.insert(food)
+        try context.save()
+        let date = ReceiptDraft.dateFormatter().string(from: .now)
+        func draft(_ note: String, day: String?) -> ReceiptDraft {
+            ReceiptDraft(item: .init(type: .expense, amountCents: 123, categoryId: "food", merchant: note, occurredDate: day))
+        }
+        let old = draft("店甲", day: date)
+        let new = draft("店乙", day: date)
+        let repeated = draft("店乙", day: date)
+        XCTAssertEqual(ReceiptDraft.possibleDuplicates([old, new, repeated], rows: [previous]), [old.id, repeated.id])
+        XCTAssertNil(ReceiptDraft.confirmedDate(nil))
+        XCTAssertNil(ReceiptDraft.confirmedDate("2026-02-30"))
+        XCTAssertNil(ReceiptDraft.confirmedDate("2099-01-01"))
+        XCTAssertNotNil(ReceiptDraft.confirmedDate("2024-02-29"))
+        MerchantCategoryMemory.clear()
+        defer { MerchantCategoryMemory.clear() }
+        XCTAssertThrowsError(try ReceiptImport.save([new], categories: [food], in: context, remember: true,
+                                                     persist: { _ in throw LedgerError.invalidAmount }))
+        XCTAssertNil(MerchantCategoryMemory.lookup(merchant: "店乙", rawText: ""))
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<BuckMeTransaction>()), 1)
+        let batch = try ReceiptImport.save([new, repeated], categories: [food], in: context, remember: true,
+                                           persist: { try $0.save() })
+        XCTAssertEqual(MerchantCategoryMemory.lookup(merchant: "店乙", rawText: ""), "food")
+        XCTAssertThrowsError(try ReceiptImport.save([new], categories: [food], in: context, remember: true))
+        try ReceiptImport.undo(batch, in: context, sync: false)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<BuckMeTransaction>()).filter { $0.deletedAt == nil }.map(\.id), [previous.id])
+        XCTAssertTrue(try QuickLogExpenseIntent.isRecentDuplicate(type: .expense, cents: 123, note: "店甲", in: context))
+        XCTAssertFalse(try QuickLogExpenseIntent.isRecentDuplicate(type: .income, cents: 123, note: "店甲", in: context))
+        XCTAssertEqual(QuickLogExpenseIntent.recordID("order-1"), QuickLogExpenseIntent.recordID(" order-1 "))
+        XCTAssertNotEqual(QuickLogExpenseIntent.recordID("order-2"), QuickLogExpenseIntent.recordID("order-1"))
+    }
+
+    func testVisionCountsSkippedAndCappedRows() throws {
+        let row = #"{"type":"expense","amount_cents":12,"category_id":"food","merchant":"小店"}"#
+        for count in [1, 20, 22] {
+            let source = "[" + (Array(repeating: row, count: count) + ["null"]).joined(separator: ",") + "]"
+            let data = try JSONSerialization.data(withJSONObject: ["candidates": [["content": ["parts": [["text": source]]]]]])
+            let bill = try XCTUnwrap(GeminiClassifier.parseVisionResult(data: data, allowedCategories: [("food", "expense")]))
+            XCTAssertEqual(bill.items.count, min(count, 20))
+            XCTAssertEqual(bill.skipped, count + 1 - min(count, 20))
+            XCTAssertEqual(bill.mayBeTruncated, count >= 20)
+        }
+    }
+
+    func testCSVProtectsTextOnlyAndSkipsTombstones() {
+        for note in ["=1+1", "+1", "-10", "@example", "  =1+1", "\t@x"] {
+            let row = BuckMeTransaction(typeRaw: "expense", amountCents: 125, categoryId: "food", note: note)
+            let csv = LedgerCSVExporter.export(transactions: [row], categories: [])
+            XCTAssertTrue(csv.contains(",-1.25,'" + note + ","))
+            row.deletedAt = .now
+            XCTAssertFalse(LedgerCSVExporter.export(transactions: [row], categories: []).contains(",-1.25,"))
+        }
+    }
+
+    func testWidgetSkipsIdenticalRefreshButNeverSkipsANewDay() {
+        let original = BuckMeWidgetSnapshot(todayExpenseCents: 10, monthExpenseCents: 20, budgetCents: 0,
+                                           macFundCents: 30, moodRaw: "hopeful", updatedAt: .now)
+        var copy = original
+        XCTAssertTrue(copy.hasSameContent(as: original))
+        copy.updatedAt = Calendar.current.date(byAdding: .day, value: 1, to: original.updatedAt)!
+        XCTAssertFalse(copy.hasSameContent(as: original))
+        copy = original
+        copy.todayExpenseCents = 11
+        XCTAssertFalse(copy.hasSameContent(as: original))
+    }
+
+    @MainActor
     func testPartialTutoringAndDeletionDoNotToggleTheWholeAggregate() {
         let lesson = BuckMeTransaction(typeRaw: "income", amountCents: 2000, categoryId: "tutoring_income", sourceRaw: "vessel_tutoring")
         let other = BuckMeTransaction(typeRaw: "income", amountCents: 8000, categoryId: "tutoring_income", sourceRaw: "vessel_tutoring")

@@ -443,11 +443,11 @@ extension BuckMeLedgerService {
     static func exportCSV(transactions: [BuckMeTransaction], categories: [BuckMeCategory]) -> String {
         let names = Dictionary(categories.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         var lines = ["id,type,amount_cents,category_id,category_name,note,source,occurred_at,updated_at,deleted_at"]
-        for row in transactions {
+        for row in transactions where row.deletedAt == nil {
             let fields = [row.id, row.typeRaw, String(row.amountCents), row.categoryId, names[row.categoryId] ?? "",
                           row.note, row.sourceRaw, SyncWire.timestamp(row.occurredAt), SyncWire.timestamp(row.updatedAt),
                           row.deletedAt.map(SyncWire.timestamp) ?? ""]
-            lines.append(fields.map { "\"" + $0.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
+            lines.append(fields.map { "\"" + LedgerCSVExporter.plainText($0).replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
                 .joined(separator: ","))
         }
         return lines.joined(separator: "\r\n") + "\r\n"
@@ -463,11 +463,11 @@ extension BuckMeLedgerService {
     static func writeWidgetSnapshot(todayExpenseCents: Int64, monthExpenseCents: Int64, budgetCents: Int64,
                                     macFundCents: Int64, vaultGoalCents: Int64 = 2_500_000,
                                     vaultGoalName: String = "储备金库", cycleStartDay: Int = 1, mood: BuckMeMood) {
-        BuckMeWidgetSnapshot(todayExpenseCents: todayExpenseCents, monthExpenseCents: monthExpenseCents,
+        let changed = BuckMeWidgetSnapshot(todayExpenseCents: todayExpenseCents, monthExpenseCents: monthExpenseCents,
                              budgetCents: budgetCents, macFundCents: macFundCents,
                              vaultGoalCents: vaultGoalCents, vaultGoalName: vaultGoalName,
                              cycleStartDay: cycleStartDay, moodRaw: mood.rawValue, updatedAt: .now).saveShared()
-        WidgetCenter.shared.reloadAllTimelines()
+        if changed { WidgetCenter.shared.reloadAllTimelines() }
     }
 }
 
@@ -495,10 +495,17 @@ enum LedgerCSVExporter {
             }
             let cents = row.amountCents.magnitude
             let amount = sign + String(format: "%llu.%02llu", cents / 100, cents % 100)
-            let fields = [label, names[row.categoryId] ?? row.categoryId, amount, row.note, row.sourceRaw]
+            let fields = [plainText(label), plainText(names[row.categoryId] ?? row.categoryId), amount,
+                          plainText(row.note), plainText(row.sourceRaw)]
             lines.append(stamp.string(from: row.occurredAt) + "," + fields.map(escape).joined(separator: ","))
         }
         return lines.joined(separator: "\r\n") + "\r\n"
+    }
+
+    static func plainText(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines.union(.controlCharacters))
+        guard let first = trimmed.first, "=+-@＝＋－＠".contains(first) else { return value }
+        return "'" + value
     }
 
     private static func escape(_ field: String) -> String {
